@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import importlib.util
-import sqlite3
 from pathlib import Path
 
 import pytest
+from dreamjob.db.driver import sqlite3
 
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "eval_employer_kind.py"
 spec = importlib.util.spec_from_file_location("eval_employer_kind", SCRIPT)

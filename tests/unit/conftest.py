@@ -21,12 +21,12 @@ one when they are done.
 from __future__ import annotations
 
 import os
-import sqlite3
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 from dreamjob.config import REPO_ROOT, get_settings
+from dreamjob.db.driver import sqlite3
 from dreamjob.db.migrator import migrate
 
 

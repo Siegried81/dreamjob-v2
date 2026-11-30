@@ -27,7 +27,6 @@ A correction is therefore private on the instant and shared only by promotion.
 
 from __future__ import annotations
 
-import sqlite3
 from collections.abc import Iterator
 from dataclasses import fields
 from datetime import UTC, datetime, timedelta
@@ -35,6 +34,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from dreamjob.config import get_settings
 from dreamjob.db.connection import execute, insert_row, query_all, utcnow
+from dreamjob.db.driver import sqlite3
 from dreamjob.db.migrator import migrate
 from dreamjob.db.repositories import employer_kind as repo
 from dreamjob.pipeline.employer_kind import (

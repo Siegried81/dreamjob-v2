@@ -54,7 +54,6 @@ import atexit
 import functools
 import logging
 import re
-import sqlite3
 import threading
 import time
 from collections.abc import Callable
@@ -62,6 +61,7 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 from dreamjob.config import get_settings
+from dreamjob.db.driver import sqlite3
 
 LOGGER_NAME = "dreamjob.database"
 

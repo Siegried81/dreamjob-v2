@@ -21,7 +21,6 @@ import base64
 import logging
 import os
 import secrets
-import sqlite3
 import sys
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
@@ -30,6 +29,7 @@ from pathlib import Path
 import pytest
 from dreamjob.config import get_settings
 from dreamjob.db.connection import database_health
+from dreamjob.db.driver import sqlite3
 from dreamjob.monitoring import scheduler as scheduler_mod
 from dreamjob.monitoring.scheduler import DB_CHECK_SECONDS, EXIT_DATABASE_CORRUPT, Scheduler, Task
 

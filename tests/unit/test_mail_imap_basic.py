@@ -1321,7 +1321,7 @@ def _load_where_is_my_data():
 def test_where_is_my_data_reads_the_given_db_read_only_and_masks_addresses(
     connected: dict, capsys
 ):
-    import sqlite3
+    from dreamjob.db.driver import sqlite3
 
     script = _load_where_is_my_data()
     db_path = Path(os.environ["DREAMJOB_DB_PATH"])

@@ -14,12 +14,11 @@ opportunities and provenance that point at them.
 
 from __future__ import annotations
 
-import sqlite3
-
 import pytest
 from dreamjob.config import get_settings
 from dreamjob.db import migrator
 from dreamjob.db.connection import insert_row, query_all, query_one, utcnow
+from dreamjob.db.driver import sqlite3
 from dreamjob.db.migrator import migrate
 from dreamjob.pipeline import dedup, knowledge_base
 

@@ -47,7 +47,6 @@ unique index is dropped first, because the duplicates return).
 from __future__ import annotations
 
 import argparse
-import sqlite3
 import sys
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -56,6 +55,7 @@ from pathlib import Path
 from dreamjob.adapters.website.crawler import registrable_domain
 from dreamjob.config import get_settings
 from dreamjob.db.connection import read_tx, write_tx
+from dreamjob.db.driver import sqlite3
 from dreamjob.pipeline.apply_contacts import AGGREGATOR_DOMAINS, JUNK_DOMAINS
 from dreamjob.pipeline.company_domains import NEVER_AN_EMPLOYER
 

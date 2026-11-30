@@ -32,6 +32,10 @@ task                          default     what it does
 ``vacancy_purge``             daily       deletes stale vacancies that no
                                           opportunity uses
                                           (``DREAMJOB_VACANCY_PURGE_SECONDS``)
+``db_backup``                 daily       writes a copy of the database
+                                          that passed ``quick_check`` to
+                                          ``data/backups``, keeps two
+                                          (``DREAMJOB_DB_BACKUP_SECONDS``)
 ============================  ==========  ==================================
 
 Two properties make this safe to run inside the API process:
@@ -51,6 +55,11 @@ starts with SQLite's ``quick_check`` (:meth:`Scheduler.database_ok`); on a
 corrupt file nothing runs, the log gets one CRITICAL line, and ``--once``
 exits with ``EXIT_DATABASE_CORRUPT`` so the calling scheduler records a
 failure instead of a clean run.
+
+Before even that check, ``--once`` skips the pass (one WARNING line, exit
+code 0) when the Docker container holds the database, or, inside the
+container, a Windows process does: the two cannot share the file, and the
+holder's own loop runs the tasks (``db/runtime_guard.py``).
 
 Running it for real
 -------------------
@@ -104,9 +113,11 @@ import random
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 from dreamjob.config import get_settings
+from dreamjob.db import runtime_guard
 from dreamjob.db.connection import (
     BULK,
     close_thread_connections,
@@ -278,6 +289,25 @@ async def _run_vacancy_purge() -> dict[str, Any]:
     long after the employer has taken them down.
     """
     return await asyncio.to_thread(_vacancy_purge_tick)
+
+
+def _db_backup_tick() -> dict[str, Any]:
+    """One backup on a worker thread, which then drops its connection."""
+    from dreamjob.db import backup  # noqa: PLC0415 - keeps gzip off the import path
+
+    try:
+        return backup.make_backup()
+    finally:
+        close_thread_connections()
+
+
+async def _run_db_backup() -> dict[str, Any]:
+    """Keep a verified copy of the database (``db/backup.py``).
+
+    It runs in whichever runtime holds the file, the container or Windows,
+    so the copy never crosses the Docker boundary while the other side writes.
+    """
+    return await asyncio.to_thread(_db_backup_tick)
 
 
 async def _run_llm_redaction() -> dict[str, Any]:
@@ -551,6 +581,8 @@ _VACANCY_REFRESH_SECONDS = get_settings().vacancy_refresh_seconds
 _JOB_ALERTS_SECONDS = get_settings().job_alerts_seconds
 #: ``DREAMJOB_VACANCY_PURGE_SECONDS``; 0 switches the task off.
 _VACANCY_PURGE_SECONDS = get_settings().vacancy_purge_seconds
+#: ``DREAMJOB_DB_BACKUP_SECONDS``; 0 switches the task off.
+_DB_BACKUP_SECONDS = get_settings().db_backup_seconds
 
 DEFAULT_TASKS: list[Task] = [
     Task("vacancy_refresh", max(60, _VACANCY_REFRESH_SECONDS), _run_vacancy_refresh,
@@ -583,6 +615,9 @@ DEFAULT_TASKS: list[Task] = [
     Task("vacancy_purge", max(60, _VACANCY_PURGE_SECONDS), _run_vacancy_purge,
          "Delete stale vacancies that no opportunity uses (FR-343)",
          enabled=_VACANCY_PURGE_SECONDS > 0),
+    Task("db_backup", max(3600, _DB_BACKUP_SECONDS), _run_db_backup,
+         "Write a verified, compressed copy of the database to data/backups",
+         enabled=_DB_BACKUP_SECONDS > 0),
 ]
 
 
@@ -804,6 +839,16 @@ async def run_now(name: str) -> dict[str, Any]:
     return await scheduler.run_task(task)
 
 
+def skip_for_other_runtime(db_path: Path | None = None) -> bool:
+    """True, with one log line, when another runtime holds the database."""
+    path = Path(db_path or get_settings().abs_db_path).resolve()
+    holders = runtime_guard.other_runtimes(path)
+    if not holders:
+        return False
+    log.warning("Scheduler pass skipped: %s", runtime_guard.describe(holders, path))
+    return True
+
+
 def main() -> None:  # pragma: no cover - the launchd / cron entry point
     parser = argparse.ArgumentParser(description="Dream Job monitoring scheduler")
     parser.add_argument(
@@ -818,6 +863,15 @@ def main() -> None:  # pragma: no cover - the launchd / cron entry point
     )
 
     from dreamjob.db.migrator import migrate  # noqa: PLC0415 - stand-alone entry point
+
+    # Before anything opens the file, even read-only: from the wrong side of
+    # the Docker bind mount, a pass would corrupt the database the container
+    # is writing.
+    # The skip exits 0: the holder's own loop runs the tasks, so nothing
+    # failed, and a non-zero code here would bury a real failure (code 2)
+    # in a history of expected skips.
+    if not args.list and skip_for_other_runtime():
+        return
 
     # Checked before ``migrate``, which writes, and so that a scheduled run on
     # a corrupt file ends with a non-zero exit code the scheduler can show.

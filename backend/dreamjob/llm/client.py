@@ -175,6 +175,12 @@ def reasoning_switch(base_url: str, model: str, strong: bool) -> str | None:
     return "low"
 
 
+#: How long one call to the local model may take.  The cloud's 180 s is too
+#: short for the composite there: gemma4-cc on a 16 GB GPU writes about 55-60
+#: tokens a second (measured), so its 6k-token answer takes about
+#: two minutes on its own, before the 8k-token prompt is read.
+LOCAL_TIMEOUT_SECONDS = 600.0
+
 #: Groq's error code for a JSON-mode call whose answer never got written, which
 #: with a reasoning model means the reasoning used up the output budget.
 _BUDGET_ERROR_CODE = "json_validate_failed"
@@ -184,6 +190,9 @@ _BUDGET_RETRY_MAX_TOKENS = 8192
 #: windows ask for 30 to 40 s; the old fixed backoff (2 s, then 4 s) retried
 #: well inside the window and turned each 429 into a failed call.
 _RATE_LIMIT_WAIT_MAX = 60.0
+#: Groq's free-tier tokens-per-minute ceiling, which a single request (prompt
+#: plus ``max_tokens``) must fit under or be refused with a 413.
+GROQ_FREE_TIER_TPM = 8_000
 _TRY_AGAIN_RE = re.compile(r"try again in (?:(\d+)m)?([\d.]+)(ms|s)\b", re.IGNORECASE)
 
 
@@ -618,12 +627,7 @@ class LLMClient:
                     "URL is configured (DREAMJOB_LOCAL_LLM_BASE_URL). It was not sent "
                     "to the cloud provider."
                 )
-            return (
-                local_url,
-                s.local_llm_api_key,
-                cfg.get("local_model") or s.local_llm_model,
-                "local",
-            )
+            return self.local_route()
 
         # A per-task model override beats the cheap/strong split entirely.
         per_task = cfg.get("task_models") or {}
@@ -641,6 +645,30 @@ class LLMClient:
             model,
             cfg.get("provider") or s.llm_provider,
         )
+
+    def local_route(self) -> tuple[str, str, str, str]:
+        """``(base_url, api_key, model, provider)`` of the local model; ``LLMError`` if none."""
+        s = self.settings
+        cfg = admin_config()
+        local_url = cfg.get("local_base_url") or s.local_llm_base_url
+        model = cfg.get("local_model") or s.local_llm_model
+        if not local_url:
+            raise LLMError("No local model is configured (DREAMJOB_LOCAL_LLM_BASE_URL).")
+        return local_url, s.local_llm_api_key, model, "local"
+
+    def routes_locally(self, task: str) -> bool:
+        """Whether the routing table already sends ``task`` to the local model."""
+        return self.route(task)[3] == "local"
+
+    def request_token_ceiling(self, task: str) -> int | None:
+        """The most tokens (prompt plus ``max_tokens``) one request may ask the main endpoint for.
+
+        Groq's free tier counts both against 8,000 tokens a minute, and a single
+        request above that is refused with a 413 on every key, every time.
+        ``None`` for an endpoint with no such ceiling.
+        """
+        base_url = self.route(task)[0]
+        return GROQ_FREE_TIER_TPM if "api.groq.com" in (base_url or "") else None
 
     @staticmethod
     def wants_strong(task: str, prefer_strong: bool | None = None) -> bool:
@@ -707,8 +735,14 @@ class LLMClient:
         prompt_template: str | None = None,
         prompt_version: str | None = None,
         retries: int = 2,
+        local: bool = False,
     ) -> LLMResult:
-        base_url, api_key, model, provider = self.route(task, prefer_strong)
+        # ``local=True`` asks for the local model by name, whatever the routing
+        # table says: a caller that tries the machine first and the cloud
+        # second (the composite) needs to choose per call.
+        base_url, api_key, model, provider = (
+            self.local_route() if local else self.route(task, prefer_strong)
+        )
         strong = self.wants_strong(task, prefer_strong)
         if not api_key and provider != "local":
             raise LLMError(
@@ -804,6 +838,18 @@ class LLMClient:
             else:
                 payload["thinking"] = thinking
             effort = reasoning_switch(base_url, model, strong)
+            if provider == "local":
+                # A local thinking model (gemma4-cc) reasons before it answers,
+                # at the same 55-60 tokens a second: on the composite that was
+                # about 20k tokens of reasoning, past every timeout (a 1,500 s
+                # try spent all 48k tokens in 735 s and answered nothing).
+                # Ollama takes "none" as thinking off.
+                effort = "none"
+                # With thinking off and JSON mode on, gemma4-cc answers a
+                # one-key {"thought": ...} object (83-154 tokens, three runs out
+                # of three).  The same request without JSON mode returns the full
+                # profile in 48 s; complete_json reads its ```json fence.
+                payload.pop("response_format", None)
             if effort is None:
                 payload.pop("reasoning_effort", None)
             else:
@@ -811,7 +857,12 @@ class LLMClient:
             budget_retried = False
             for attempt in range(retries + 1):
                 try:
-                    with httpx.Client(timeout=self.timeout) as client:
+                    timeout = (
+                        max(self.timeout, LOCAL_TIMEOUT_SECONDS)
+                        if provider == "local"
+                        else self.timeout
+                    )
+                    with httpx.Client(timeout=timeout) as client:
                         for key in keys:
                             resp = client.post(
                                 f"{base_url.rstrip('/')}/chat/completions",
@@ -874,7 +925,14 @@ class LLMClient:
                     break
                 except Exception as exc:  # noqa: BLE001 - retried, then surfaced
                     last_error = exc
-                    if attempt >= retries:
+                    # A local model that timed out is busy with the same long
+                    # answer, and one that refused the connection is not
+                    # running: asking again only adds the wait (3 x 180 s for
+                    # one composite before this) ahead of the cloud attempt.
+                    if attempt >= retries or (
+                        provider == "local"
+                        and isinstance(exc, (httpx.TimeoutException, httpx.ConnectError))
+                    ):
                         break
                     time.sleep(2 ** attempt * 2)
             if data is not None:

@@ -113,7 +113,8 @@ export default function CompositeProfile({ composite, findings, busy, onBuild, o
             <span>
               This version was assembled straight from your profile, without the synthesis:{' '}
               {degraded}. Nothing below is invented, but it is thinner than a synthesised
-              profile — re-synthesise to try again.
+              profile. Fix the cause above first (for a local model, start Ollama), then
+              re-synthesise.
             </span>
           </div>
         )}

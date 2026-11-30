@@ -50,7 +50,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import sqlite3
 import threading
 import time
 import uuid
@@ -66,6 +65,7 @@ from dreamjob.db.connection import (
     utcnow,
     write_tx,
 )
+from dreamjob.db.driver import sqlite3
 from dreamjob.db.migrator import migrate
 from dreamjob.jobs.runner import JobContext, runner
 

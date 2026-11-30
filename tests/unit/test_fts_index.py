@@ -51,7 +51,6 @@ Everything here is offline and runs against a throw-away database.
 from __future__ import annotations
 
 import random
-import sqlite3
 import statistics
 from collections.abc import Callable, Iterator
 
@@ -66,6 +65,7 @@ from dreamjob.db.connection import (
     query_one,
     write_tx,
 )
+from dreamjob.db.driver import sqlite3
 from dreamjob.db.migrator import migrate
 from dreamjob.db.repositories import knowledge as kb
 from dreamjob.observability import db_logging

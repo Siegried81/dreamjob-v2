@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import sqlite3
 import sys
 from pathlib import Path
 from typing import Any
@@ -29,6 +28,8 @@ from typing import Any
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "backend"))
 
+from dreamjob.db import runtime_guard  # noqa: E402
+from dreamjob.db.driver import sqlite3  # noqa: E402
 from dreamjob.pipeline.dedup import normalise_company_name  # noqa: E402
 
 LABELS = ROOT / "tests" / "fixtures" / "agency_labels.json"
@@ -157,6 +158,9 @@ def main(argv: list[str] | None = None) -> int:
     if not args.db.exists():
         print(f"No database at {args.db}", file=sys.stderr)
         return 1
+    # Refused while the Docker container (or Windows, seen from it) holds the
+    # file: a connection from the other side corrupts it (db/runtime_guard.py).
+    runtime_guard.hold(args.db)
     conn = sqlite3.connect(f"file:{args.db}?mode=ro", uri=True)
     try:
         result = evaluate(load_labels(), read_rows(conn))

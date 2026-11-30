@@ -190,6 +190,11 @@ class Settings(BaseSettings):
     # How often the scheduler deletes stale vacancies no opportunity uses
     # (pipeline/knowledge_base.py purge_unlinked_vacancies); 0 turns it off.
     vacancy_purge_seconds: int = Field(86400, alias="DREAMJOB_VACANCY_PURGE_SECONDS")
+    # How often the scheduler writes a verified, gzipped copy of the database to
+    # data/backups (db/backup.py), and how many copies it keeps (about 200 MB
+    # each for a 750 MB database); 0 seconds turns it off.
+    db_backup_seconds: int = Field(86400, alias="DREAMJOB_DB_BACKUP_SECONDS")
+    db_backup_keep: int = Field(2, alias="DREAMJOB_DB_BACKUP_KEEP")
     # How often connected Gmail mailboxes are read for the job-alert e-mails of
     # the senders in mail/job_alerts.py ALERT_SOURCES; 0 turns it off.
     job_alerts_seconds: int = Field(900, alias="DREAMJOB_JOB_ALERTS_SECONDS")

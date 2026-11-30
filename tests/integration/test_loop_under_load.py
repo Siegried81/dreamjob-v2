@@ -57,7 +57,6 @@ import asyncio
 import base64
 import contextlib
 import secrets
-import sqlite3
 import threading
 import time
 from collections.abc import Iterator
@@ -78,6 +77,7 @@ from dreamjob.adapters.base import (
 )
 from dreamjob.config import REPO_ROOT, get_settings
 from dreamjob.db.connection import from_json, insert_row, query_one, upsert_row, utcnow
+from dreamjob.db.driver import sqlite3
 from dreamjob.db.migrator import migrate
 from dreamjob.db.repositories import campaigns as campaign_repo
 from dreamjob.egress.client import EgressClient, FetchResult

@@ -45,13 +45,13 @@ if that is ever inconvenient, ``knowledge.reindex_all()`` rebuilds it from
 from __future__ import annotations
 
 import argparse
-import sqlite3
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from dreamjob.config import get_settings
 from dreamjob.db.connection import read_tx, write_tx
+from dreamjob.db.driver import sqlite3
 
 BACKUP_STAMP = "20260912"
 BACKUP_PREFIX = f"zz_backup_e2e_fixtures_{BACKUP_STAMP}"

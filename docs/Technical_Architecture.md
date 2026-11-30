@@ -20,7 +20,7 @@ of taking those constraints seriously rather than working around them.
 |---|---|---|
 | Frontend | React SPA | Route-level code splitting; the API is the only contract |
 | Backend | Python | FastAPI, asyncio, in-process job runner |
-| Database | SQLite | WAL mode, **one writer**, SQL confined to a repository layer |
+| Database | SQLite (through `sqlean.py`, SQLite 3.51.3 or later) | WAL mode, **one writer**, SQL confined to a repository layer |
 | LLM | DeepSeek | OpenAI-compatible transport, so a local model substitutes without code change |
 | Browser | CDP via Playwright | Attach-only; no credential handling anywhere in the codebase |
 
@@ -164,7 +164,11 @@ llm.complete_json(
 
 - **Routing (FR-362, NFR-306).** Administrator settings beat `.env`; a per-task
   model override beats the cheap/strong split; privacy-sensitive tasks (composite profile, tailored CV, motivation document) route to a local
-  OpenAI-compatible endpoint when one is configured. Settings are cached 30
+  OpenAI-compatible endpoint when one is configured. The composite profile
+  tries the local model first even when it is not listed in the local tasks,
+  then the main endpoint with a budget that fits its per-request ceiling
+  (8,000 tokens on Groq's free tier, prompt included), and skips that attempt
+  when the prompt leaves too little room. Settings are cached 30
   seconds and invalidated on save, so a change on the admin screen takes effect
   on the next call rather than the next restart.
 - **Budget (NFR-104).** Checked before each call, debited after. `should_degrade()`
@@ -329,6 +333,9 @@ database; a pass is trusted for an hour inside the API loop). On a corrupt file
 no task runs, one CRITICAL line goes to the log, and `--once` exits with code 2,
 so Task Scheduler or cron shows a failed run. Without it, a corrupt database
 made every task fail on its own each pass while the run still exited 0.
+When the Docker container holds the database (section 12.3), `--once` from
+Windows skips the pass before it opens the file (one WARNING line, exit code
+0): the container's own loop runs the tasks.
 
 `scripts/browser.sh` launches a Chromium-based browser with a remote debugging
 port and a dedicated profile, for the collection steps that need a logged-in
@@ -618,8 +625,26 @@ docker compose up --build     # builds the image "dreamjob-v2:local", then start
 Open http://localhost:8000 (use `localhost`, not `127.0.0.1`: passkeys refuse an IP).
 The container mounts the host's `data/` and `logs/`, so it sees the same database,
 accounts and documents as the dev server. **Run one or the other, never both**:
-SQLite locking is not reliable across the Windows/Docker boundary, and two
-schedulers would collect into the same database. The container is never restarted
+SQLite's locks and its `-shm` index do not work across the Windows/Docker
+boundary, and using the file from both sides corrupted it twice (24/11 and
+30/11, the container collecting while the Windows scheduled task ran). This is
+enforced now: every process that opens the database keeps a heartbeat in
+`data/dreamjob.db.runtimes/`, and a process from the other side refuses to open
+the file while one is less than two minutes old (`backend/dreamjob/db/runtime_guard.py`).
+The container then fails at its first step with a message saying what to stop.
+
+The guard only covers dreamjob's own code. An external tool (DB Browser, the
+`sqlite3` CLI) opened on the live file can do the same damage, so open a backup
+instead. The `db_backup` scheduler task writes one a day to `data/backups/`,
+from whichever side holds the database: a snapshot through SQLite's backup
+API, kept only if it passes `quick_check`, then gzipped (754 MB gave 212 MB on
+30/11). It keeps the newest two (`DREAMJOB_DB_BACKUP_KEEP`). To make one now,
+or to unpack one into a `.db` a tool can open:
+
+    PYTHONPATH=backend .venv/Scripts/python.exe -m dreamjob.db.backup
+    PYTHONPATH=backend .venv/Scripts/python.exe -m dreamjob.db.backup --extract data/backups/<file>.db.gz
+
+The container is never restarted
 on its own (`restart: "no"`). The port is bound to 127.0.0.1 only and mail stays
 in dry-run unless you change `DREAMJOB_MAIL_DRY_RUN` in `docker-compose.yml`.
 Browser automation attaches to a Chrome on the host over CDP, which the container

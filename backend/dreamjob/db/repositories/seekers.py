@@ -26,7 +26,6 @@ never picked up: FR-108 keeps the market data that the campaigns produced.
 from __future__ import annotations
 
 import json
-import sqlite3
 from typing import Any
 
 from dreamjob.db.connection import (
@@ -38,6 +37,7 @@ from dreamjob.db.connection import (
     utcnow,
     write_tx,
 )
+from dreamjob.db.driver import sqlite3
 
 # Private tables in a foreign-key-safe deletion order: children before the
 # rows they reference, ``job_seeker`` itself last (handled separately).

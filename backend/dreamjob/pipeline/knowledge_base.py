@@ -22,12 +22,12 @@ from __future__ import annotations
 
 import logging
 import math
-import sqlite3
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from dreamjob.db.connection import from_json, utcnow
+from dreamjob.db.driver import sqlite3
 from dreamjob.db.repositories import campaigns as campaign_repo
 from dreamjob.db.repositories import knowledge as repo
 from dreamjob.egress import client as egress_client

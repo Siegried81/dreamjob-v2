@@ -35,7 +35,6 @@ import json
 import os
 import re
 import secrets
-import sqlite3
 import sys
 from collections.abc import Iterator
 from pathlib import Path
@@ -46,6 +45,7 @@ from dreamjob.adapters import discover
 from dreamjob.adapters.ats import detect
 from dreamjob.adapters.base import get_adapter
 from dreamjob.config import get_settings
+from dreamjob.db.driver import sqlite3
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = REPO_ROOT / "scripts" / "import_board_registry.py"

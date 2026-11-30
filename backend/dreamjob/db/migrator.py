@@ -12,11 +12,11 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
-import sqlite3
 from collections.abc import Iterator
 from pathlib import Path
 
 from dreamjob.db.connection import get_connection, utcnow, write_tx
+from dreamjob.db.driver import sqlite3
 
 log = logging.getLogger(__name__)
 

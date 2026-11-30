@@ -13,13 +13,13 @@ from __future__ import annotations
 
 import logging
 import os
-import sqlite3
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 from dreamjob.config import get_settings
 from dreamjob.db.connection import insert_row, query_all, query_one, update_row, utcnow
+from dreamjob.db.driver import sqlite3
 from dreamjob.db.migrator import migrate
 from dreamjob.observability import db_logging
 
