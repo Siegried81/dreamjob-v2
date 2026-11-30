@@ -17,11 +17,12 @@ backup API rather than a file copy, so pages still in the WAL are included.
 from __future__ import annotations
 
 import argparse
-import sqlite3
 from datetime import UTC, datetime
 
 from dreamjob.config import get_settings
+from dreamjob.db import runtime_guard
 from dreamjob.db.connection import query_one
+from dreamjob.db.driver import sqlite3
 from dreamjob.pipeline import knowledge_base
 
 
@@ -55,6 +56,9 @@ def main() -> int:
     db_path = get_settings().abs_db_path
     stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
     backup = db_path.with_name(f"{db_path.name}.backup-{stamp}-before-purge")
+    # Refused while the Docker container (or Windows, seen from it) holds the
+    # file: a connection from the other side corrupts it (db/runtime_guard.py).
+    runtime_guard.hold(db_path)
     with sqlite3.connect(db_path) as source, sqlite3.connect(backup) as target:
         source.backup(target)
     print(f"Backup: {backup}")

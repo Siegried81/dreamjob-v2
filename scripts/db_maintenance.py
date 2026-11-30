@@ -31,11 +31,11 @@ from __future__ import annotations
 
 import argparse
 import shutil
-import sqlite3
 from pathlib import Path
 
 from dreamjob.config import get_settings
 from dreamjob.db.connection import read_tx, write_tx
+from dreamjob.db.driver import sqlite3
 
 #: Columns whose text dominates ``opportunity``.  Ordered as they are reported,
 #: largest expected first; the length sums are what the report is built on.

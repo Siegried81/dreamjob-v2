@@ -136,3 +136,64 @@ def test_a_failure_log_names_the_providers_code_and_a_slice_of_the_body(monkeypa
     assert "code=json_validate_failed" in text
     assert "Failed to generate JSON" in text
     assert "Bearer" not in text and "k1" not in text, "never the key or the headers"
+
+
+def _local_client(monkeypatch):
+    import dreamjob.llm.client as client_mod
+
+    monkeypatch.setattr(client_mod, "admin_config", lambda: {})
+    return _client(
+        local_llm_base_url="http://localhost:11434/v1", local_llm_model="gemma4-cc", **MODELS
+    )
+
+
+@pytest.mark.usefixtures("db")
+def test_a_local_call_turns_thinking_off_and_waits_longer(monkeypatch):
+    # gemma4-cc reasoned for about 20k tokens on the composite at 55-60 tokens
+    # a second, past the 180 s timeout, so the synthesis never came back.
+    import dreamjob.llm.client as client_mod
+
+    sent: list[dict] = []
+    timeouts: list[float] = []
+    scripted = _scripted([_Response(ANSWER)], sent)
+
+    class _Timed(scripted):
+        def __init__(self, *args: Any, timeout: float, **kwargs: Any) -> None:
+            timeouts.append(timeout)
+
+    monkeypatch.setattr(client_mod.httpx, "Client", _Timed)
+    _local_client(monkeypatch).complete(
+        "profile.composite", "s", "u", local=True, json_mode=True
+    )
+    assert sent[0]["reasoning_effort"] == "none"
+    # JSON mode made gemma4-cc answer {"thought": ...} instead of the profile.
+    assert "response_format" not in sent[0]
+    assert timeouts == [client_mod.LOCAL_TIMEOUT_SECONDS]
+
+
+@pytest.mark.parametrize("error", ["ReadTimeout", "ConnectError"])
+@pytest.mark.usefixtures("db")
+def test_a_local_timeout_or_refusal_is_not_retried(monkeypatch, error):
+    # Three 180 s attempts took 552 s for one failed composite on 30 November.
+    import dreamjob.llm.client as client_mod
+
+    calls: list[int] = []
+
+    class _Slow:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def __enter__(self) -> _Slow:
+            return self
+
+        def __exit__(self, *exc: object) -> bool:
+            return False
+
+        def post(self, *args: Any, **kwargs: Any) -> _Response:
+            calls.append(1)
+            raise getattr(client_mod.httpx, error)("no answer")
+
+    monkeypatch.setattr(client_mod.httpx, "Client", _Slow)
+    with pytest.raises(client_mod.LLMError):
+        _local_client(monkeypatch).complete("profile.composite", "s", "u", local=True)
+    assert calls == [1]

@@ -6,6 +6,12 @@ defusedxml>=0.7.1
 pydantic>=2.14.3
 pydantic-settings>=2.16.3
 
+# --- Database --------------------------------------------------------------
+# Python's own sqlite3 links SQLite 3.50.4 on Windows (3.14.7), which has the
+# WAL-reset corruption bug fixed in 3.51.3. sqlean.py ships a current SQLite
+# with the same DB-API; see backend/dreamjob/db/driver.py.
+sqlean.py>=3.51.3
+
 # --- HTTP / egress ---------------------------------------------------------
 httpx>=0.28.1
 

@@ -293,7 +293,7 @@ def test_the_script_counts_by_default(
 def test_the_script_backs_up_then_deletes(
     corpus: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import sqlite3
+    from dreamjob.db.driver import sqlite3
 
     assert _script(monkeypatch, "--days", "0", "--apply").main() == 0
 

@@ -7,13 +7,13 @@ notices and says something useful about it.
 
 from __future__ import annotations
 
-import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 from dreamjob.db import connection as conn_mod
 from dreamjob.db.connection import insert_row, utcnow
+from dreamjob.db.driver import sqlite3
 from dreamjob.db.migrator import migrate
 
 

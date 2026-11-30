@@ -10,7 +10,6 @@ exception may escape.
 
 from __future__ import annotations
 
-import sqlite3
 import threading
 import time
 from collections.abc import Iterator
@@ -23,6 +22,7 @@ from dreamjob.db.connection import (
     query_one,
     utcnow,
 )
+from dreamjob.db.driver import sqlite3
 from dreamjob.db.migrator import migrate
 from dreamjob.db.repositories import seekers as repo
 from dreamjob.security import auth_service as auth

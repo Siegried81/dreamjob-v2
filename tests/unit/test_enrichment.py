@@ -619,6 +619,12 @@ class _FailingLLM:
     def complete_json(self, task: str, *, system: str, user: str, **kw: object) -> object:
         raise self.error
 
+    def request_token_ceiling(self, task: str) -> int | None:
+        return None
+
+    def routes_locally(self, task: str) -> bool:
+        return False
+
 
 def test_composite_synthesis_failure_records_the_degraded_reason() -> None:
     """The structural fallback must not look like a normal synthesis.

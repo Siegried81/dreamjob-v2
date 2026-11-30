@@ -26,6 +26,8 @@ from a Yahoo or other IMAP mailbox when `DREAMJOB_ALERTS_IMAP_USER` and
 `DREAMJOB_ALERTS_IMAP_PASSWORD` (an app password) are set.
 
 Run the container or the local dev server on a given `data/`, never both:
-SQLite locking is not reliable across the Windows/Docker boundary.
+SQLite locking does not work across the Windows/Docker boundary, and sharing
+the file corrupts it. The app refuses to open a database the other side is
+using.
 
 Tags: `latest` (main), `sha-<commit>`, and `<version>` for release tags.

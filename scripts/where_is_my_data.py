@@ -19,9 +19,14 @@ output is safe to paste.
 from __future__ import annotations
 
 import argparse
-import sqlite3
 import sys
 from pathlib import Path
+
+# Run from a clone without installing the package.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "backend"))
+
+from dreamjob.db import runtime_guard  # noqa: E402
+from dreamjob.db.driver import sqlite3  # noqa: E402
 
 #: Tables worth counting, with what a row in each one actually means.  Keeping
 #: the explanation next to the table is the whole point: a bare "vacancy: 137"
@@ -50,8 +55,6 @@ def mask_address(address: str | None) -> str:
 
 def default_db_path() -> Path:
     """The path the app itself would open, read from its settings."""
-    # Run from a clone without installing the package.
-    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "backend"))
     from dreamjob.config import get_settings  # noqa: PLC0415
 
     return Path(get_settings().abs_db_path)
@@ -59,6 +62,9 @@ def default_db_path() -> Path:
 
 def open_read_only(db_path: Path) -> sqlite3.Connection:
     """A connection that cannot write: SQLite refuses any statement that would."""
+    # Refused while the Docker container (or Windows, seen from it) holds the
+    # file: a connection from the other side corrupts it (db/runtime_guard.py).
+    runtime_guard.hold(db_path)
     conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     return conn

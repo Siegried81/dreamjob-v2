@@ -59,7 +59,6 @@ from __future__ import annotations
 
 import json
 import logging
-import sqlite3
 import threading
 import time
 import uuid
@@ -71,6 +70,8 @@ from pathlib import Path
 from typing import Any
 
 from dreamjob.config import get_settings
+from dreamjob.db import runtime_guard
+from dreamjob.db.driver import assert_safe_sqlite, sqlite3
 from dreamjob.observability import db_logging
 
 log = logging.getLogger(__name__)
@@ -393,7 +394,11 @@ def get_connection(db_path: Path | None = None) -> sqlite3.Connection:
     key = f"conn_{path}"
     conn = getattr(_local, key, None)
     if conn is None:
+        assert_safe_sqlite()
         path.parent.mkdir(parents=True, exist_ok=True)
+        # Refuses a file the Docker container (or, from inside it, Windows) is
+        # using: see db/runtime_guard.py for why that corrupts it.
+        runtime_guard.hold(path)
         conn = sqlite3.connect(
             str(path), check_same_thread=False, timeout=BUSY_TIMEOUT_MS / 1000.0
         )
@@ -423,6 +428,9 @@ def database_health(db_path: Path | None = None, max_errors: int = 5) -> str | N
     path = db_path or get_settings().abs_db_path
     if not path.exists():
         return None
+    # Read-only still maps the -shm index, so the other runtime must not be in.
+    assert_safe_sqlite()
+    runtime_guard.hold(path)
     try:
         conn = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)
         try:

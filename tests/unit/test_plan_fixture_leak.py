@@ -26,8 +26,6 @@ exactly the leak's mechanism, and the reason the guard is the second net and
 
 from __future__ import annotations
 
-import sqlite3
-
 import pytest
 from dreamjob.adapters import discover
 from dreamjob.adapters.base import all_adapters
@@ -36,6 +34,7 @@ from dreamjob.browser import linkedin as li
 from dreamjob.config import REPO_ROOT, get_settings
 from dreamjob.db import migrator
 from dreamjob.db.connection import insert_row, query_all, query_one, upsert_row, utcnow, write_tx
+from dreamjob.db.driver import sqlite3
 from dreamjob.db.migrator import migrate
 from dreamjob.db.repositories import campaigns as campaign_repo
 

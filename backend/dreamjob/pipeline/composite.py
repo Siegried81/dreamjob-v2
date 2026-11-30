@@ -522,6 +522,94 @@ def build_composite(
     return stored
 
 
+#: The reasoning model spends this budget on its private reasoning *and* on
+#: the answer, and this is the longest answer the product asks for: ten blocks
+#: of statements plus an evidence_refs entry for every one of them.  Measured
+#: over e2e runs, one synthesis of this profile spent 21k tokens reasoning and
+#: 6k answering, and a 24,000 budget truncated the JSON mid-statement - which
+#: is not a failed call but a *silent* one, because the fallback then produces
+#: a composite with no narrative in it.  Syntheses of the same profile have
+#: spent 17,012, 23,693 and 26,481 tokens; 48,000 leaves the worst of those at
+#: 55% of the budget.
+COMPOSITE_MAX_TOKENS = 48_000
+#: Below this, a cloud attempt under a per-request ceiling is not worth
+#: sending: the answer alone is about 6k tokens.
+COMPOSITE_MIN_CLOUD_TOKENS = 3_000
+#: Room left between the prompt estimate (4 characters a token) and the
+#: provider's ceiling, because the estimate is rough.
+CEILING_MARGIN_TOKENS = 500
+
+
+def _complete(
+    llm: LLMClient,
+    *,
+    system: str,
+    user: str,
+    untrusted: dict[str, str],
+    entity_id: str,
+    prompt_name: str,
+    prompt_version: str,
+) -> tuple[Any, str, str]:
+    """``(answer, route, "")`` from the local model, else the cloud; ``(None, "", reason)`` if neither.
+
+    The composite is the longest answer the product asks for and it carries
+    the whole profile, so the local model goes first: it costs nothing, keeps
+    the profile on the machine, and has no per-request ceiling.  When it is not
+    configured or not running, the main endpoint gets the call.  On Groq's free
+    tier that endpoint refuses any request above 8,000 tokens (prompt plus
+    ``max_tokens``) with a 413, every time, so the cloud attempt asks for what
+    fits under the ceiling, and is not sent at all when the prompt leaves too
+    little room: a retry would fail the same way.
+    """
+    common = {
+        "system": system,
+        "user": user,
+        "untrusted": untrusted,
+        "entity_type": "composite_profile",
+        "entity_id": entity_id,
+        "prompt_template": prompt_name,
+        "prompt_version": prompt_version,
+    }
+    reasons = []
+    try:
+        return llm.complete_json(
+            "profile.composite", local=True, max_tokens=COMPOSITE_MAX_TOKENS, **common
+        ), "local", ""
+    except (LLMError, BudgetExhausted) as exc:
+        reasons.append(f"local model: {str(exc)[:200]}")
+        log.info("Composite synthesis on the local model failed (%s); trying the cloud", exc)
+
+    max_tokens = COMPOSITE_MAX_TOKENS
+    try:
+        # A profile kept on the machine (DREAMJOB_LOCAL_LLM_TASKS) never goes
+        # to the cloud, and a second try on the same local model would only
+        # repeat the failure, after another wait of up to ten minutes.
+        if llm.routes_locally("profile.composite"):
+            reasons.append("cloud: not used, profile tasks are kept on the local model")
+            return None, "", "; ".join(reasons)
+        ceiling = llm.request_token_ceiling("profile.composite")
+    except LLMError as exc:  # a task routed to a local model that is missing
+        reasons.append(f"cloud: {str(exc)[:200]}")
+        return None, "", "; ".join(reasons)
+    if ceiling is not None:
+        fenced = sum(len(v) for v in untrusted.values())
+        prompt_tokens = (len(system) + len(user) + fenced) // 4
+        max_tokens = min(max_tokens, ceiling - prompt_tokens - CEILING_MARGIN_TOKENS)
+        if max_tokens < COMPOSITE_MIN_CLOUD_TOKENS:
+            reasons.append(
+                f"cloud: the prompt (about {prompt_tokens:,} tokens) leaves no room for "
+                f"the answer under the provider's {ceiling:,}-token limit per request"
+            )
+            return None, "", "; ".join(reasons)
+    try:
+        return llm.complete_json(
+            "profile.composite", max_tokens=max_tokens, **common
+        ), "cloud", ""
+    except (LLMError, BudgetExhausted) as exc:
+        reasons.append(f"cloud: {str(exc)[:200]}")
+        return None, "", "; ".join(reasons)
+
+
 def _synthesise(
     llm: LLMClient,
     *,
@@ -547,30 +635,16 @@ def _synthesise(
     if findings_payload:
         untrusted["web_findings"] = json.dumps(findings_payload, ensure_ascii=False, default=str)
 
-    try:
-        data = llm.complete_json(
-            "profile.composite",
-            system=system,
-            user=user,
-            untrusted=untrusted,
-            entity_type="composite_profile",
-            entity_id=version["id"],
-            prompt_template=prompt.name,
-            prompt_version=prompt.version,
-            # The reasoning model spends this budget on its private reasoning
-            # *and* on the answer, and this is the longest answer the product
-            # asks for: ten blocks of statements plus an evidence_refs entry
-            # for every one of them.  Measured over e2e runs, one synthesis of
-            # this profile spent 21k tokens reasoning and 6k answering, and a
-            # 24,000 budget truncated the JSON mid-statement - which is not a
-            # failed call but a *silent* one, because the fallback below then
-            # produces a composite with no narrative in it.  Syntheses of the
-            # same profile have spent 17,012, 23,693 and 26,481 tokens; 48,000
-            # leaves the worst of those at 55% of the budget.
-            max_tokens=48_000,
-        )
-    except (LLMError, BudgetExhausted) as exc:
-        reason = str(exc)[:300]
+    data, route, reason = _complete(
+        llm,
+        system=system,
+        user=user,
+        untrusted=untrusted,
+        entity_id=version["id"],
+        prompt_name=prompt.name,
+        prompt_version=prompt.version,
+    )
+    if data is None:
         log.warning("Composite synthesis failed (%s); falling back to structural", reason)
         return _structural_fallback(version, findings, reason)
 
@@ -586,6 +660,10 @@ def _synthesise(
         return _structural_fallback(version, findings, reason)
     blocks["_generation"] = {
         "mode": "llm",
+        # Which side wrote it: a local and a cloud synthesis of the same
+        # profile differ in style and depth, and a reader comparing two
+        # versions needs to know why.
+        "route": route,
         "prompt": prompt.name,
         "prompt_version": prompt.version,
     }

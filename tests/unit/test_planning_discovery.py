@@ -15,7 +15,6 @@ Everything runs against a throw-away SQLite file, with no network and no LLM.
 from __future__ import annotations
 
 import json
-import sqlite3
 
 import pytest
 from dreamjob.adapters.ats.common import ATSAdapter
@@ -23,6 +22,7 @@ from dreamjob.adapters.base import AdapterCapabilities
 from dreamjob.adapters.jobboards.eures import EuresAdapter
 from dreamjob.config import get_settings
 from dreamjob.db.connection import insert_row, upsert_row, utcnow
+from dreamjob.db.driver import sqlite3
 from dreamjob.db.migrator import migrate
 from dreamjob.db.repositories import campaigns as campaign_repo
 from dreamjob.pipeline import discovery, planning

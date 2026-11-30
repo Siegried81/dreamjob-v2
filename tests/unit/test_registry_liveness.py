@@ -64,7 +64,7 @@ def test_the_state_column_holds_the_three_words_and_no_others(db):
     assert "liveness" not in columns, "one fact should not have two column names"
 
     repo.upsert({"vendor": "lever", "slug": "acme", "source": "commoncrawl"})
-    import sqlite3
+    from dreamjob.db.driver import sqlite3
 
     with pytest.raises(sqlite3.IntegrityError):
         repo.upsert({"vendor": "lever", "slug": "acme", "state": "dead"})

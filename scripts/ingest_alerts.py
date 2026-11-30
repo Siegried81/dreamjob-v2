@@ -22,11 +22,12 @@ here prints a setting's value.
 from __future__ import annotations
 
 import logging
-import sqlite3
 import sys
 from pathlib import Path
 
 from dreamjob.config import get_settings
+from dreamjob.db import runtime_guard
+from dreamjob.db.driver import sqlite3
 from dreamjob.db.repositories import admin as admin_repo
 from dreamjob.mail import job_alerts
 
@@ -82,6 +83,9 @@ def verdict_line(totals: dict, cursor_after: str | None, logged_errors: int = 0)
 
 
 def alert_counts(db: Path) -> dict[str, int]:
+    # Refused while the Docker container (or Windows, seen from it) holds the
+    # file: a connection from the other side corrupts it (db/runtime_guard.py).
+    runtime_guard.hold(db)
     conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
     try:
         return dict(conn.execute(
