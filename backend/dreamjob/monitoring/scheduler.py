@@ -54,7 +54,10 @@ The exception is a corrupt database, which breaks every task at once.  A pass
 starts with SQLite's ``quick_check`` (:meth:`Scheduler.database_ok`); on a
 corrupt file nothing runs, the log gets one CRITICAL line, and ``--once``
 exits with ``EXIT_DATABASE_CORRUPT`` so the calling scheduler records a
-failure instead of a clean run.
+failure instead of a clean run.  After a sound ``quick_check`` the same check
+looks for rows ``.recover`` left broken (``db/text_check.py``), which ``quick_check``
+cannot see; those rows only break the queries that meet them, so the pass
+goes on and the count is logged at ERROR and returned under ``broken_rows``.
 
 Before even that check, ``--once`` skips the pass (one WARNING line, exit
 code 0) when the Docker container holds the database, or, inside the
@@ -127,8 +130,11 @@ from dreamjob.db.connection import (
     utcnow,
     write_lane,
 )
+from dreamjob.db.driver import sqlite3
 from dreamjob.db.repositories import knowledge as kb_repo
 from dreamjob.db.repositories import pipeline_cards as repo
+from dreamjob.db.text_check import broken_rows
+from dreamjob.db.text_check import describe as describe_broken_rows
 from dreamjob.monitoring import digest as digest_mod
 from dreamjob.monitoring import watchlist as watchlist_mod
 
@@ -144,6 +150,15 @@ JITTER_SECONDS = 20
 #: A failed check is never trusted: the next tick checks again, so the tasks
 #: resume on their own once the file has been repaired or restored.
 DB_CHECK_SECONDS = 3600
+
+#: After a scan a lock kept out, it runs again on a tick at most this often;
+#: ``--once`` checks twice within a second and scans once.
+SCAN_AGAIN_SECONDS = 30
+
+#: While known broken rows remain, the scan runs again this often, so a
+#: repair shows within minutes.  Some rows are left alone on purpose and may
+#: stay for good: a full read of the file every tick would be wasted I/O.
+BROKEN_RESCAN_SECONDS = 600
 #: Exit code of ``--once`` / ``--task`` when the database is corrupt, so a
 #: Task Scheduler or cron entry shows a failed run instead of "0".
 EXIT_DATABASE_CORRUPT = 2
@@ -644,6 +659,17 @@ class Scheduler:
     #: check said (``None`` while the file is sound).
     db_checked_at: datetime | None = None
     db_problem: str | None = None
+    #: Rows per table ``.recover`` left broken (``db/text_check.py``), as of
+    #: the last check; empty when every value reads.
+    db_broken: dict[str, int] = field(default_factory=dict)
+    #: Why the last scan for broken rows failed, so a stale count is not taken
+    #: for the current state; ``None`` after a scan that ran.
+    db_scan_error: str | None = None
+    #: Whether that failure was a lock, which clears on its own and is worth
+    #: retrying soon; any other error waits as long as known broken rows do.
+    db_scan_locked: bool = False
+    # When the broken-row scan last ran, so two checks a second apart scan once.
+    db_scanned_at: datetime | None = None
 
     @property
     def running(self) -> bool:
@@ -693,7 +719,12 @@ class Scheduler:
         Without this, a corrupt file shows up as every task failing on its own,
         one traceback per task per pass, and the scheduled run still reports
         success.  A sound result is trusted for ``DB_CHECK_SECONDS``; a broken
-        one is checked again on every tick so work resumes after a repair.
+        one is checked again on every tick so work resumes after a repair.  The
+        broken-row scan runs again sooner: every ``SCAN_AGAIN_SECONDS`` after a
+        lock kept it out, and every ``BROKEN_RESCAN_SECONDS`` after any other
+        failure or while known rows remain, so a released lock or a repair
+        shows without waiting the hour, and a lasting error does not re-read
+        the whole file every tick.
         """
         moment = now or datetime.now(UTC)
         if (
@@ -701,6 +732,14 @@ class Scheduler:
             and self.db_checked_at is not None
             and moment - self.db_checked_at < timedelta(seconds=DB_CHECK_SECONDS)
         ):
+            wait = (SCAN_AGAIN_SECONDS if self.db_scan_error and self.db_scan_locked
+                    else BROKEN_RESCAN_SECONDS if self.db_scan_error or self.db_broken
+                    else None)
+            if wait is not None and (
+                self.db_scanned_at is None
+                or moment - self.db_scanned_at >= timedelta(seconds=wait)
+            ):
+                await self._check_text(moment)
             return True
         problem = await asyncio.to_thread(database_health)
         if problem is None:
@@ -708,6 +747,7 @@ class Scheduler:
                 log.warning("The database passes quick_check again; scheduler tasks resume")
             self.db_problem = None
             self.db_checked_at = moment
+            await self._check_text(moment)
             return True
         if self.db_problem is None:
             log.critical(
@@ -715,13 +755,59 @@ class Scheduler:
                 "repaired or restored. quick_check says:\n%s", problem,
             )
         self.db_problem = problem
+        # The count read the file before it broke; it says nothing now.
+        self.db_broken, self.db_scan_error = {}, None
         return False
+
+    async def _check_text(self, moment: datetime) -> None:
+        """Look for the broken rows ``quick_check`` cannot see; log them when the count changes.
+
+        Broken rows do not stop the pass: they break only the queries that
+        meet them, and the mail and alert tasks must keep running.  Those
+        queries fail without saying why, so the count goes to the log at
+        ERROR and into every pass summary until the rows are repaired.
+        """
+        self.db_scanned_at = moment
+        try:
+            found = await asyncio.to_thread(broken_rows)
+        except Exception as exc:  # noqa: BLE001 - a failed scan must not stop the pass
+            error = str(exc)[:200]
+            # A lock held past the busy timeout, or the other runtime holding
+            # the file: nothing is wrong with this process, try next pass.
+            # Any other error, an OperationalError such as "unable to open
+            # database file" included, gets one traceback per new message and
+            # a short line while it repeats.
+            transient = isinstance(exc, runtime_guard.OtherRuntimeActive) or (
+                isinstance(exc, sqlite3.OperationalError)
+                and ("locked" in error or "busy" in error)
+            )
+            if transient:
+                log.warning("Broken-row scan skipped this pass: %s", error)
+            elif error != self.db_scan_error:
+                log.exception("Scanning the database for broken rows failed")
+            else:
+                log.warning("Broken-row scan failed again: %s", error)
+            self.db_scan_error, self.db_scan_locked = error, transient
+            return
+        self.db_scan_error = None
+        counts = {table: len(ids) for table, ids in found.items()}
+        if counts and counts != self.db_broken:
+            log.error("The database holds %s", describe_broken_rows(found))
+        elif not counts and self.db_broken:
+            log.warning("The database has no broken rows any more")
+        self.db_broken = counts
 
     async def run_due(self, *, now: datetime | None = None) -> dict[str, Any]:
         """Run every task whose interval has elapsed.  This is ``--once``.
 
         Nothing runs on a database that fails ``quick_check``: the tasks would
         each fail anyway, and the ones that write could make the damage worse.
+
+        Returns one entry per task run, plus two that are not tasks:
+        ``database`` when the file is corrupt and nothing ran, and
+        ``broken_rows`` (counts per table, or ``{scan_failed, last_known}``)
+        while the scan finds rows it cannot read.  The second does not change
+        ``--once``'s exit code: the tasks ran, and the ERROR line says the rest.
         """
         moment = now or datetime.now(UTC)
         if not await self.database_ok(moment):
@@ -738,6 +824,12 @@ class Scheduler:
             except Exception as exc:  # noqa: BLE001 - one task must not stop the tick
                 log.exception("Scheduler task %s could not be triggered", task.name)
                 outcomes[task.name] = {"error": str(exc)[:500]}
+        # Its own key: ``database`` means a corrupt file and no task run.
+        if self.db_scan_error:
+            outcomes["broken_rows"] = {"scan_failed": self.db_scan_error,
+                                       "last_known": dict(self.db_broken)}
+        elif self.db_broken:
+            outcomes["broken_rows"] = dict(self.db_broken)
         self.runs += 1
         return outcomes
 
@@ -786,6 +878,8 @@ class Scheduler:
             "database": {
                 "checked_at": self.db_checked_at.isoformat() if self.db_checked_at else None,
                 "problem": self.db_problem,
+                "broken_rows": dict(self.db_broken),
+                "scan_error": self.db_scan_error,
             },
             "tasks": [
                 {

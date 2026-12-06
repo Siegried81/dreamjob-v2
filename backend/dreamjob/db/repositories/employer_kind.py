@@ -31,6 +31,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from dreamjob.db.connection import (
+    check_identifiers,
     from_json,
     insert_row,
     new_id,
@@ -409,6 +410,7 @@ def record_verdict(
         key: (to_json(value) if key in _JSON_COLUMNS else value) for key, value in row.items()
     }
 
+    check_identifiers(payload)
     columns = ", ".join(payload)
     marks = ", ".join(f":{k}" for k in payload)
     updates = ", ".join(f"{k}=excluded.{k}" for k in payload if k != "company_id")

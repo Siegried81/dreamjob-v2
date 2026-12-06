@@ -16,6 +16,7 @@ from __future__ import annotations
 from typing import Any
 
 from dreamjob.db.connection import (
+    check_identifiers,
     new_id,
     query_all,
     query_one,
@@ -85,6 +86,7 @@ def upsert_financial_year(data: dict) -> str:
     with write_tx() as conn:
         if existing is None:
             payload["id"] = values.get("id") or new_id()
+            check_identifiers(payload)
             cols = ", ".join(payload)
             marks = ", ".join(f":{k}" for k in payload)
             conn.execute(f"INSERT INTO financial_year ({cols}) VALUES ({marks})", payload)
@@ -99,6 +101,7 @@ def upsert_financial_year(data: dict) -> str:
         merged.pop("fiscal_year", None)
         if not merged:
             return str(existing["id"])
+        check_identifiers(merged)
         sets = ", ".join(f"{k}=:{k}" for k in merged)
         merged["__id"] = existing["id"]
         conn.execute(f"UPDATE financial_year SET {sets} WHERE id=:__id", merged)
@@ -192,11 +195,13 @@ def upsert_analysis(data: dict) -> str:
     with write_tx() as conn:
         if existing is None:
             payload["id"] = values.get("id") or new_id()
+            check_identifiers(payload)
             cols = ", ".join(payload)
             marks = ", ".join(f":{k}" for k in payload)
             conn.execute(f"INSERT INTO financial_analysis ({cols}) VALUES ({marks})", payload)
             return str(payload["id"])
         payload.pop("company_id", None)
+        check_identifiers(payload)
         sets = ", ".join(f"{k}=:{k}" for k in payload)
         payload["__id"] = existing["id"]
         conn.execute(f"UPDATE financial_analysis SET {sets} WHERE id=:__id", payload)

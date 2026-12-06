@@ -11,6 +11,7 @@ from __future__ import annotations
 from typing import Any
 
 from dreamjob.db.connection import (
+    check_identifiers,
     execute,
     from_json,
     insert_row,
@@ -412,6 +413,7 @@ def record_extraction_rate(adapter_key: str, rate: float | None, had_success: bo
         )
     if had_success:
         values["last_success_at"] = utcnow()
+    check_identifiers(values)
     sets = ", ".join(f"{k} = :{k}" for k in values)
     values["__key"] = adapter_key
     execute(f"UPDATE source_catalogue SET {sets} WHERE adapter_key = :__key", values)

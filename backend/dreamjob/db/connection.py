@@ -59,11 +59,12 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import threading
 import time
 import uuid
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -235,6 +236,25 @@ class _WriteGate:
 
 _write_gate = _WriteGate()
 _local = threading.local()
+
+
+#: A plain SQL name: letters, digits and underscores, not starting with a digit.
+_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
+
+
+def check_identifiers(names: Iterable[str], table: str | None = None) -> None:
+    """Raise ``ValueError`` unless ``table`` and every name are plain SQL names.
+
+    Values always travel as bound parameters, but table and column names
+    cannot: the generic helpers paste a dict's keys into the statement.  A key
+    such as ``"is_admin=1 --"`` would otherwise rewrite the statement (there,
+    comment the ``WHERE`` out and update every row).  Every caller passes names
+    from the code today; this keeps a key that came from a request from ever
+    becoming SQL.
+    """
+    for name in ([table] if table is not None else []) + list(names):
+        if not isinstance(name, str) or not _IDENTIFIER.match(name):
+            raise ValueError(f"not a plain SQL name: {name!r}")
 
 
 def new_id() -> str:
@@ -432,7 +452,9 @@ def database_health(db_path: Path | None = None, max_errors: int = 5) -> str | N
     assert_safe_sqlite()
     runtime_guard.hold(path)
     try:
-        conn = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)
+        # as_uri percent-encodes the path: a '#' or '?' in a folder name would
+        # otherwise end the file name early.
+        conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
         try:
             rows = conn.execute(f"PRAGMA quick_check({int(max_errors)})").fetchall()
         finally:
@@ -594,6 +616,7 @@ def insert_row(table: str, values: dict, db_path: Path | None = None) -> str:
     values = dict(values)
     values.setdefault("id", new_id())
     payload = {k: (to_json(v) if isinstance(v, (dict, list)) else v) for k, v in values.items()}
+    check_identifiers(payload, table)
     cols = ", ".join(payload)
     marks = ", ".join(f":{k}" for k in payload)
     with db_logging.writing(table, "INSERT", values["id"]), write_tx(db_path) as conn:
@@ -625,6 +648,7 @@ def insert_row_versioned(
     with db_logging.writing(table, "INSERT", values["id"]), write_tx(db_path) as conn:
         row = conn.execute(version_sql, version_params).fetchone()
         payload[version_column] = int((row[0] if row else 0) or 0) + 1
+        check_identifiers(payload, table)
         cols = ", ".join(payload)
         marks = ", ".join(f":{k}" for k in payload)
         conn.execute(f"INSERT INTO {table} ({cols}) VALUES ({marks})", payload)
@@ -653,6 +677,7 @@ def delete_then_insert(
                 k: (to_json(v) if isinstance(v, (dict, list)) else v)
                 for k, v in payload_values.items()
             }
+            check_identifiers(payload, table)
             cols = ", ".join(payload)
             marks = ", ".join(f":{k}" for k in payload)
             conn.execute(f"INSERT INTO {table} ({cols}) VALUES ({marks})", payload)
@@ -665,6 +690,7 @@ def upsert_row(
 ) -> None:
     values = dict(values)
     payload = {k: (to_json(v) if isinstance(v, (dict, list)) else v) for k, v in values.items()}
+    check_identifiers([*payload, *conflict_cols], table)
     cols = ", ".join(payload)
     marks = ", ".join(f":{k}" for k in payload)
     updates = ", ".join(f"{k}=excluded.{k}" for k in payload if k not in conflict_cols)
@@ -681,6 +707,7 @@ def update_row(table: str, row_id: str, values: dict, db_path: Path | None = Non
     if not values:
         return
     payload = {k: (to_json(v) if isinstance(v, (dict, list)) else v) for k, v in values.items()}
+    check_identifiers(payload, table)
     sets = ", ".join(f"{k}=:{k}" for k in payload)
     payload["__id"] = row_id
     with db_logging.writing(table, "UPDATE", row_id), write_tx(db_path) as conn:

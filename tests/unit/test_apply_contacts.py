@@ -861,7 +861,7 @@ def test_the_discovery_job_is_registered_and_runs_a_bounded_pass(
         def save_checkpoint(self, **kwargs: Any) -> None:
             self.saved = kwargs
 
-        def progress(self, done: int, total: int | None = None) -> None:
+        def progress(self, done: int, total: int | None = None, *, defer: bool = False) -> None:
             pass
 
     ctx = _Ctx()
@@ -1278,7 +1278,7 @@ def test_the_discovery_worker_drives_the_bar_from_the_callback(
         def save_checkpoint(self, **kwargs: Any) -> None:
             self.checkpoints.append(kwargs)
 
-        def progress(self, done: int, total: int | None = None) -> None:
+        def progress(self, done: int, total: int | None = None, *, defer: bool = False) -> None:
             self.progress_calls.append((done, total))
 
     ctx = _Ctx()
@@ -1391,7 +1391,7 @@ class _WorkerCtx:
     def save_checkpoint(self, **kwargs: Any) -> None:
         self.checkpoints.append(kwargs)
 
-    def progress(self, done: int, total: int | None = None) -> None:
+    def progress(self, done: int, total: int | None = None, *, defer: bool = False) -> None:
         self.progress_calls.append((done, total))
 
 

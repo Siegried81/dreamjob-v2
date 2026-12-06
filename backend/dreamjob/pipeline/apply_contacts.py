@@ -1653,13 +1653,6 @@ async def contacts_discovery_worker(ctx: JobContext):
                 visited.append(company_id)
                 visited_set.add(company_id)
                 unflushed += 1
-        total = payload.get("total")
-        if total:
-            done = int(payload.get("done") or 0)
-            if payload.get("phase") in ("start", "company"):
-                ctx.progress(base + done, base + int(total))
-            else:
-                ctx.progress(done, int(total))
         extra: dict[str, Any] = {}
         if payload.get("report"):
             extra["report"] = payload["report"]
@@ -1671,6 +1664,15 @@ async def contacts_discovery_worker(ctx: JobContext):
             extra["visited_company_ids"] = visited[-30000:]
             unflushed = 0
             last_write = now
+        total = payload.get("total")
+        if total:
+            done = int(payload.get("done") or 0)
+            # With a checkpoint to save, the bar rides in the same write, so a
+            # poll never sees the new total beside the previous report.
+            if payload.get("phase") in ("start", "company"):
+                ctx.progress(base + done, base + int(total), defer=bool(extra))
+            else:
+                ctx.progress(done, int(total), defer=bool(extra))
         if extra:
             ctx.save_checkpoint(**extra)
 

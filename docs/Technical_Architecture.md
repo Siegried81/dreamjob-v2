@@ -333,6 +333,22 @@ database; a pass is trusted for an hour inside the API loop). On a corrupt file
 no task runs, one CRITICAL line goes to the log, and `--once` exits with code 2,
 so Task Scheduler or cron shows a failed run. Without it, a corrupt database
 made every task fail on its own each pass while the run still exited 0.
+The same check then looks for rows `.recover` left broken (`db/text_check.py`,
+about 1 s on 795 MB): TEXT values that are not UTF-8 in any ordinary table,
+and vacancies whose `collected_at` does not even start with a date.
+`quick_check` passes such a row, but any query that reads an unreadable one
+fails whole. Those rows don't stop the pass: the count goes to the log at
+ERROR and into the pass summary under `broken_rows`, and `--once` still
+exits 0 because the other tasks ran. After a lock kept the scan out, it
+runs again within 30 s; after any other failure, or while known rows remain,
+every 10 minutes.
+`python -m dreamjob.db.text_check --repair` deletes the broken vacancies
+nothing points to, with their provenance and embeddings, and clears the
+unreadable cells of those an opportunity uses (a cleared `dedup_key` is
+computed again only when its inputs survived and the row is not glued).
+It then compares the `vacancy_fts` index with `vacancy` and rebuilds it if
+they differ. Other tables are reported only, and `.recover`'s `lost_and_found*` debris
+tables are not scanned.
 When the Docker container holds the database (section 12.3), `--once` from
 Windows skips the pass before it opens the file (one WARNING line, exit code
 0): the container's own loop runs the tasks.
@@ -410,9 +426,9 @@ profiled as if it were the client.
 
 ## 9. Testing
 
-**2,613 tests collected, 72,466 lines across 155 files** (`tests/**/*.py`;
-`-m 'not llm and not load'` deselects 14, leaving 2,599, of which the CI
-command's `tests/unit tests/integration` runs 2,565. The offline pass count is
+**2,708 tests collected, 73,862 lines across 161 files** (`tests/**/*.py`;
+`-m 'not llm and not load'` deselects 14, leaving 2,694, of which the CI
+command's `tests/unit tests/integration` runs 2,660. The offline pass count is
 in `README.md`).
 Each runs against a migrated temporary database and without network access; LLM
 and HTTP paths are stubbed or skipped, and the network and load tests are

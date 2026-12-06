@@ -27,6 +27,7 @@ import logging
 from typing import Any
 
 from dreamjob.db.connection import (
+    check_identifiers,
     execute,
     new_id,
     query_all,
@@ -75,6 +76,7 @@ def record_identity(company_id: str, values: dict[str, Any]) -> None:
         "established_at": utcnow(),
         "expires_at": values.get("expires_at"),
     }
+    check_identifiers(payload)
     columns = ", ".join(payload)
     marks = ", ".join(f":{k}" for k in payload)
     updates = ", ".join(

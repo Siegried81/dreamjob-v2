@@ -11,7 +11,7 @@ from dataclasses import dataclass
 
 from fastapi import Depends, HTTPException, Request, status
 
-from dreamjob.db.connection import query_one, utcnow
+from dreamjob.db.connection import check_identifiers, query_one, utcnow
 from dreamjob.security.crypto import client_binding, hash_token
 
 SESSION_COOKIE = "dreamjob_session"
@@ -81,6 +81,7 @@ def current_admin(seeker: CurrentSeeker = Depends(current_seeker)) -> CurrentSee
 
 def owned_or_404(table: str, row_id: str, seeker_id: str) -> dict:
     """Fetch a private row, 404-ing if it belongs to another job seeker (FR-344)."""
+    check_identifiers((), table)
     row = query_one(f"SELECT * FROM {table} WHERE id = ? AND job_seeker_id = ?", (row_id, seeker_id))
     if row is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, f"{table} not found")

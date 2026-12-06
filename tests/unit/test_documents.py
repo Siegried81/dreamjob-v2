@@ -816,6 +816,39 @@ def test_invented_figures_in_the_email_block_dispatch() -> None:
     assert package_module.approve(ids["seeker"], [edited["id"]], actor="test")["approved"] == []
 
 
+def test_ids_and_timestamps_lend_no_figures() -> None:
+    """A random id or the clock must not vouch for an invented number.
+
+    Seeded rows get uuid4 ids, and any of them can hold the digit runs ``480``
+    or ``1997`` the test above invents.  These ids always do.  A timestamp
+    keeps its date, which a letter may quote, and loses its time.
+    """
+    from dreamjob.documents.consistency import opening_figures
+
+    opening = {
+        "id": "3fa480b1997c4e2d9a0b1c2d3e4f5a6b",
+        "company_id": "3fa480b1-997c-4e2d-9a0b-1c2d3e4f5a6b",
+        "created_at": "2026-12-06T14:03:21+00:00",
+        "deadline": "2027-01-15",
+        "title": "Data analyst, 3 years, team of 12",
+    }
+    figures = opening_figures(opening)
+    assert not {"480", "1997", "14", "21"} & figures, figures
+    assert {"3", "12", "2027", "2026"} <= figures
+
+
+def test_a_reference_that_looks_hex_still_lends_its_figures() -> None:
+    """Only the id shapes the app writes are dropped, not every string of hex letters.
+
+    A Belgian IBAN with its spaces removed, ``BE68539007547034``, is all hex
+    characters; a letter quoting it must not be reported as inventing it.
+    """
+    from dreamjob.documents.consistency import opening_figures
+
+    figures = opening_figures({"iban": "BE68539007547034", "ref": "DE89370400440532013000"})
+    assert {"68539007547034", "89370400440532013000"} <= figures, figures
+
+
 @pytest.mark.parametrize("language", ["en", "nl", "fr", "de"])
 @pytest.mark.parametrize("opening", ["opportunity", "speculative"])
 def test_generated_material_passes_its_own_checks(language: str, opening: str) -> None:

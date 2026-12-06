@@ -25,6 +25,7 @@ from collections.abc import Iterator
 from typing import Any
 
 from dreamjob.db.connection import (
+    check_identifiers,
     from_json,
     insert_row,
     query_all,
@@ -547,6 +548,7 @@ def update_opportunity(
         invalidate_active_seeker_cache()
         return
     encoded = {k: (to_json(v) if isinstance(v, dict | list) else v) for k, v in payload.items()}
+    check_identifiers(encoded)
     assignments = ", ".join(f"{k}=:{k}" for k in encoded)
     encoded["__id"] = opportunity_id
     encoded["__seeker"] = job_seeker_id

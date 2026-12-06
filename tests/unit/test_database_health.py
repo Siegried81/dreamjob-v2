@@ -90,6 +90,19 @@ def test_a_file_that_does_not_exist_yet_is_not_corrupt(tmp_path: Path) -> None:
     assert database_health(tmp_path / "nowhere.db") is None
 
 
+def test_a_folder_name_with_uri_characters_reaches_the_right_file(tmp_path: Path) -> None:
+    # Pasted raw into a ``file:`` URI, '#' starts a fragment and '%' an escape,
+    # so the check would open some other path and report a sound file as broken.
+    folder = tmp_path / "data#1 %41"
+    folder.mkdir()
+    db = folder / "x.db"
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE t (v TEXT)")
+    conn.commit()
+    conn.close()
+    assert database_health(db) is None
+
+
 def test_a_damaged_page_is_reported(tmp_path: Path) -> None:
     problem = database_health(_corrupt_copy(tmp_path))
     assert problem is not None
