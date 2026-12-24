@@ -68,8 +68,8 @@ of taking those constraints seriously rather than working around them.
 ```
 
 **Scale** (`backend/**/*.py`, `frontend/**/*.{js,jsx}`, `tests/**/*.py`).
-247 Python modules / 129,071 lines · 147 JS modules / 45,057 lines · 153 test
-files / 72,107 lines · 46 migrations · 24 versioned prompt templates · 36
+251 Python modules / 130,519 lines · 147 JS modules / 45,058 lines · 161 test
+files / 74,072 lines · 47 migrations · 24 versioned prompt templates · 36
 declared source adapters, 30 of them enabled. The offline pass count is in
 `README.md`. Lines are counted with `git ls-files 'backend/*.py' | xargs cat | wc -l`,
 and the same with `frontend/*.js frontend/*.jsx` and `tests/*.py`.
@@ -107,7 +107,7 @@ at the boundary. Migrations are forward-only `NNN_name.sql` files with a
 recorded checksum; editing an applied migration is a warning, not a silent
 divergence.
 
-**Schema shape.** 92 logical tables across 46 migrations (49 seeker-scoped, 40
+**Schema shape.** 92 logical tables across 47 migrations (49 seeker-scoped, 40
 shared, one migration ledger, and two FTS5 virtual tables; the nine FTS5 shadow
 tables take `sqlite_master` to 101) plus a
 `usable_contact` view that encodes the objection rule at the database:
@@ -426,9 +426,9 @@ profiled as if it were the client.
 
 ## 9. Testing
 
-**2,712 tests collected, 73,936 lines across 161 files** (`tests/**/*.py`;
-`-m 'not llm and not load'` deselects 14, leaving 2,698, of which the CI
-command's `tests/unit tests/integration` runs 2,664. The offline pass count is
+**2,720 tests collected, 74,072 lines across 161 files** (`tests/**/*.py`;
+`-m 'not llm and not load'` deselects 14, leaving 2,706, of which the CI
+command's `tests/unit tests/integration` runs 2,672. The offline pass count is
 in `README.md`).
 Each runs against a migrated temporary database and without network access; LLM
 and HTTP paths are stubbed or skipped, and the network and load tests are
@@ -565,7 +565,7 @@ returns. There is no button for it on a screen yet.
 
 **Reading a Microsoft 365 / Outlook.com inbox**: read-only, for reply and
 bounce detection: register an app as described in
-[docs/M365_Mail_Setup.md](docs/M365_Mail_Setup.md), set `M365_CLIENT_ID`, then
+[M365_Mail_Setup.md](M365_Mail_Setup.md), set `M365_CLIENT_ID`, then
 connect through `GET /api/mail/m365/authorize`. It never sends.
 
 `DREAMJOB_MAIL_DRY_RUN` defaults to `true`: the whole path runs, recipient,
@@ -737,7 +737,7 @@ collected them (30 days by default) and are never shared between job seekers.
 
 DeepSeek processes data outside the EU. You are told before any profile data is
 sent, and your consent is recorded (CR-410). Privacy-sensitive steps can be
-routed to a local model instead. See [DPIA.md](docs/DPIA.md).
+routed to a local model instead. See [DPIA.md](DPIA.md).
 
 ### 12.8 Help inside the product
 
