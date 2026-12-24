@@ -24,11 +24,11 @@ import secrets
 import sys
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 import pytest
 from dreamjob.config import get_settings
-from dreamjob.db.connection import database_health
+from dreamjob.db.connection import database_health, read_only_uri
 from dreamjob.db.driver import sqlite3
 from dreamjob.monitoring import scheduler as scheduler_mod
 from dreamjob.monitoring.scheduler import DB_CHECK_SECONDS, EXIT_DATABASE_CORRUPT, Scheduler, Task
@@ -101,6 +101,14 @@ def test_a_folder_name_with_uri_characters_reaches_the_right_file(tmp_path: Path
     conn.commit()
     conn.close()
     assert database_health(db) is None
+
+
+def test_a_network_path_keeps_its_server_out_of_the_uri_authority() -> None:
+    # SQLite refuses ``file://server/...``, so a sound file on a Windows share
+    # or a mapped drive would be reported as corrupt.
+    unc = PureWindowsPath("//nas/data/a#b/x.db")
+    assert read_only_uri(unc) == "file:////nas/data/a%23b/x.db?mode=ro"
+    assert read_only_uri(PureWindowsPath("Z:/x.db")) == "file:///Z:/x.db?mode=ro"
 
 
 def test_a_damaged_page_is_reported(tmp_path: Path) -> None:

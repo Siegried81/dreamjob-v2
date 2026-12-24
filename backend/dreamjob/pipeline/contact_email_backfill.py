@@ -573,8 +573,8 @@ async def contact_email_backfill_worker(ctx: JobContext):
         ctx.job_seeker_id or "", limit=limit, on_progress=on_progress, **options
     )
     payload = report.as_dict()
+    ctx.progress(1, 1, defer=True)
     ctx.save_checkpoint(report=payload)
-    ctx.progress(1, 1)
     yield payload
 
 

@@ -210,7 +210,7 @@ async def generate(
                 )
             except Exception as exc:  # noqa: BLE001 - one failure must not stop the batch
                 ctx.record_error(f"{opportunity_id}: {exc}")
-            ctx.progress(index + 1, len(ids))
+            ctx.progress(index + 1, len(ids), defer=True)
             ctx.save_checkpoint(done=index + 1)
             yield opportunity_id
 

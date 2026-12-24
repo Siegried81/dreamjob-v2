@@ -1687,8 +1687,8 @@ async def contacts_discovery_worker(ctx: JobContext):
         # rather than from the start.
         flush_visited(force=True)
     payload = report.as_dict()
+    ctx.progress(1, 1, defer=True)
     ctx.save_checkpoint(report=payload)
-    ctx.progress(1, 1)
     yield payload
 
 

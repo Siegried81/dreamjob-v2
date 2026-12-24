@@ -391,7 +391,7 @@ another way is never taken for debris.
   SET NULL` would empty its offer), clearing only their unreadable cells: NULL
   where the column allows it, else the text with U+FFFD for the bad bytes.
   A glued `collected_at` becomes the creation date of the offer's first
-  opportunity, the latest it can have been collected. A cleared `dedup_key`
+  opportunity that has a readable date, the latest it can have been collected. A cleared `dedup_key`
   is computed again only when none of the fields it is built from was
   cleared, the row is not glued, and no other vacancy holds it: a key built
   without the URL, or from another record's title, would never match the

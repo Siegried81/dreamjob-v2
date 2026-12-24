@@ -67,7 +67,7 @@ from collections import deque
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Any
 
 from dreamjob.config import get_settings
@@ -429,6 +429,20 @@ def get_connection(db_path: Path | None = None) -> sqlite3.Connection:
     return conn
 
 
+def read_only_uri(path: PurePath) -> str:
+    """The SQLite URI that opens the absolute ``path`` read-only.
+
+    ``as_uri`` percent-encodes the path: a '#' or '?' in a folder name would
+    otherwise end the file name early.  A Windows network path, which is also
+    what ``resolve`` makes of a mapped drive, comes out as ``file://server/...``;
+    SQLite refuses a server name there and wants it in the path, after four slashes.
+    """
+    uri = path.as_uri()
+    if not uri.startswith("file:///"):
+        uri = "file:////" + uri.removeprefix("file://")
+    return f"{uri}?mode=ro"
+
+
 def database_health(db_path: Path | None = None, max_errors: int = 5) -> str | None:
     """Run SQLite's ``quick_check``; ``None`` when the file is sound, else what is wrong.
 
@@ -452,9 +466,7 @@ def database_health(db_path: Path | None = None, max_errors: int = 5) -> str | N
     assert_safe_sqlite()
     runtime_guard.hold(path)
     try:
-        # as_uri percent-encodes the path: a '#' or '?' in a folder name would
-        # otherwise end the file name early.
-        conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+        conn = sqlite3.connect(read_only_uri(path.resolve()), uri=True)
         try:
             rows = conn.execute(f"PRAGMA quick_check({int(max_errors)})").fetchall()
         finally:

@@ -54,7 +54,7 @@ scan ran before the lock was taken.
 * Left alone and reported: a row whose own ``id`` is unreadable (rewriting
   the id would cut the very link that kept it), a glued row whose text all
   reads (nothing says which of its cells are wrong), and a glued row with no
-  opportunity to date it.
+  opportunity whose own date reads.
 
     python -m dreamjob.db.text_check            # list the broken rows
     python -m dreamjob.db.text_check --repair   # fix the broken vacancies
@@ -69,7 +69,7 @@ from pathlib import Path
 
 from dreamjob.config import get_settings
 from dreamjob.db import runtime_guard
-from dreamjob.db.connection import write_tx
+from dreamjob.db.connection import read_only_uri, write_tx
 from dreamjob.db.driver import assert_safe_sqlite, sqlite3
 from dreamjob.pipeline.dedup import assign_dedup_key
 
@@ -81,12 +81,15 @@ REPAIRABLE = "vacancy"
 #: Name prefix of the tables ``.recover`` writes its unplaced cells to.
 RECOVER_DEBRIS = "lost_and_found"
 
+#: Text that starts with a ``YYYY-MM-DD`` date.
+DATE_GLOB = "'[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*'"
+
 #: A vacancy whose ``collected_at`` is not an ISO timestamp was glued by ``.recover``.
 #: The column has TEXT affinity, so a glued number is stored as text; only a
 #: glued BLOB keeps another type, and it is no date either.
 GLUED_VACANCY = (
     "(typeof(collected_at) <> 'text' OR "
-    "collected_at NOT GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*')"
+    f"collected_at NOT GLOB {DATE_GLOB})"
 )
 
 #: The vacancy fields ``dedup_key`` is built from (``pipeline/dedup.py``).
@@ -148,7 +151,7 @@ def broken_rows(db_path: Path | None = None) -> dict[str, list[int]]:
         return {}
     assert_safe_sqlite()
     runtime_guard.hold(path)
-    conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=SCAN_BUSY_SECONDS)
+    conn = sqlite3.connect(read_only_uri(path.resolve()), uri=True, timeout=SCAN_BUSY_SECONDS)
     try:
         conn.text_factory = bytes
         found: dict[str, list[int]] = {}
@@ -184,7 +187,8 @@ def describe(found: dict[str, list[int]]) -> str:
     )
     steps = []
     if REPAIRABLE in found:
-        steps.append(f"run python -m dreamjob.db.text_check --repair for {REPAIRABLE}")
+        steps.append(f"run python -m dreamjob.db.text_check --repair for {REPAIRABLE} "
+                     "(rows it lists as skipped need a decision by hand)")
     if found.keys() - {REPAIRABLE}:
         steps.append("repair the other tables by hand")
     return (
@@ -314,11 +318,17 @@ def repair_vacancies(db_path: Path | None = None) -> dict[str, object]:
                 if glued:
                     # The offer was collected no later than the first
                     # opportunity made from it, so that date stands in.
-                    first = conn.execute(
-                        "SELECT min(o.created_at) FROM opportunity o JOIN vacancy v "
-                        "ON o.vacancy_id = v.id WHERE v.rowid = ?",
-                        (rowid,),
-                    ).fetchone()[0]
+                    # ``.recover`` may have broken the opportunity as well: read as
+                    # bytes, and keep only a date that reads.
+                    dates = [
+                        bytes(r[0])
+                        for r in conn.execute(
+                            "SELECT CAST(o.created_at AS BLOB) FROM opportunity o JOIN vacancy v "
+                            f"ON o.vacancy_id = v.id WHERE v.rowid = ? AND o.created_at GLOB {DATE_GLOB}",
+                            (rowid,),
+                        )
+                    ]
+                    first = min((d.decode() for d in dates if not _unreadable(d)), default=None)
                     if first is None:
                         skipped.append(rowid)
                         continue

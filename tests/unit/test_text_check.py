@@ -18,8 +18,9 @@ What is pinned down here:
   that no opportunity can date, and never touches any other table;
 * the scheduler still runs its tasks, logs the count once at ERROR across
   checks, puts it in the pass summary, says so when the scan failed rather
-  than repeating the last count, and scans again 30 s after a failed scan
-  and every 10 minutes while known rows remain, not only once an hour;
+  than repeating the last count, and scans again on the next tick after a
+  lock, and every 10 minutes after another failure or while known rows
+  remain, not only once an hour;
 * the log line names ``--repair`` only when ``vacancy`` is listed.
 
 No network is involved; every test runs on its own migrated database.
@@ -221,6 +222,9 @@ def test_a_comment_in_a_create_statement_does_not_hide_a_table(isolated_db: Path
 
 def test_the_log_line_names_repair_only_for_vacancy() -> None:
     assert "--repair for vacancy" in describe({"vacancy": [1]})
+    # Some vacancies are left alone by --repair: the line must not send the
+    # reader back to a command that changes nothing for them.
+    assert "skipped" in describe({"vacancy": [1]})
     other = describe({"company": [3]})
     assert "--repair" not in other and "by hand" in other
     both = describe({"vacancy": [1], "company": [3]})
@@ -456,6 +460,35 @@ def test_repair_leaves_no_dedup_key_when_another_vacancy_holds_it(isolated_db: P
 
     assert result == {**NOTHING_DONE, "cleared": [used], "dedup_key_missing": [used], "other_tables": {}}
     assert _cells(isolated_db, "dedup_key") == (None,)
+
+
+@pytest.mark.parametrize("usable", [True, False])
+def test_repair_ignores_an_opportunity_date_recover_broke(isolated_db: Path, usable: bool) -> None:
+    # ``.recover`` can glue an opportunity too: its date may be unreadable (which
+    # would abort the whole repair) or no date at all (which would leave the row glued).
+    conn = _raw(isolated_db)
+    rowid = _referenced_vacancy(conn, title=True)
+    conn.execute("UPDATE vacancy SET collected_at = 'res?' WHERE id = 'used'")
+    conn.execute("UPDATE opportunity SET campaign_id = 'c1'")  # one offer per campaign
+    _opportunity(conn, "o2", "used")
+    conn.execute(
+        "UPDATE opportunity SET created_at = CAST(? AS TEXT) WHERE id = 'o2'", (b"2026-01-01" + GARBAGE,)
+    )
+    conn.execute("UPDATE opportunity SET campaign_id = 'c2' WHERE id = 'o2'")
+    _opportunity(conn, "o3", "used")
+    conn.execute("UPDATE opportunity SET created_at = '000 junk' WHERE id = 'o3'")
+    if not usable:
+        conn.execute("UPDATE opportunity SET created_at = 'junk' WHERE id = 'o1'")
+    conn.commit()
+    conn.close()
+
+    result = repair_vacancies()
+
+    if usable:
+        assert result["cleared"] == [rowid]
+        assert _cells(isolated_db, "collected_at") == ("2026-10-04T16:11:30+00:00",)
+    else:
+        assert result["skipped"] == [rowid] and result["cleared"] == []
 
 
 def test_repair_leaves_a_glued_row_no_opportunity_can_date(isolated_db: Path) -> None:

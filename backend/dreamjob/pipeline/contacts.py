@@ -534,7 +534,7 @@ def sweep_retention(now: str | None = None) -> dict[str, Any]:
 async def retention_sweeper(ctx: JobContext) -> dict[str, Any]:
     """Job wrapper around :func:`sweep_retention` (NFR-303)."""
     report = sweep_retention()
-    ctx.progress(report["contacts"] + report["network_members"])
+    ctx.progress(report["contacts"] + report["network_members"], defer=True)
     ctx.save_checkpoint(last_sweep=report)
     return report
 

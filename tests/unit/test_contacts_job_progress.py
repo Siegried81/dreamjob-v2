@@ -251,3 +251,36 @@ def test_the_backfill_worker_writes_its_total_with_its_report(monkeypatch: pytes
     asyncio.run(run())
     start = [w for w in writes if w.get("progress_total") == 3]
     assert len(start) == 1 and "considered" in start[0].get("checkpoint", ""), writes
+
+
+def test_no_worker_writes_the_bar_apart_from_its_checkpoint() -> None:
+    """Every ``ctx.progress`` next to a ``save_checkpoint`` is deferred into it.
+
+    The race is the same wherever the two calls sit side by side, so the
+    source is read as a whole rather than one worker at a time. The collection
+    job's own ``books.progress`` is coalesced on purpose and is not concerned.
+    """
+    import ast
+
+    import dreamjob
+
+    def call(node: ast.stmt) -> tuple[str, ast.Call] | None:
+        """The method name and call of a ``ctx.method(...)`` statement, else None."""
+        value = getattr(node, "value", None)
+        if isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute):
+            if ast.unparse(value.func.value) in ("ctx", "self.ctx"):
+                return value.func.attr, value
+        return None
+
+    apart = []
+    for path in Path(dreamjob.__file__).parent.rglob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            blocks = [getattr(node, name, None) for name in ("body", "orelse", "finalbody")]
+            pairs = [p for b in blocks if isinstance(b, list) for p in zip(b, b[1:], strict=False)]
+            for first, second in pairs:
+                a, b = call(first), call(second)
+                if not a or not b or {a[0], b[0]} != {"progress", "save_checkpoint"}:
+                    continue
+                if a[0] != "progress" or not any(k.arg == "defer" for k in a[1].keywords):
+                    apart.append(f"{path.name}:{first.lineno}")
+    assert apart == []

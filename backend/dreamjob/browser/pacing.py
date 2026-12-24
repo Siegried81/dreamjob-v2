@@ -697,7 +697,7 @@ class PacedRun:
         if not self.ctx:
             return
         absolute = self.done_offset + done
-        self.ctx.progress(absolute, self.done_offset + report.total)
+        self.ctx.progress(absolute, self.done_offset + report.total, defer=True)
         self.ctx.save_checkpoint(
             site=self.site,
             done=absolute,
