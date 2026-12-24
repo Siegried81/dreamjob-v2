@@ -26,7 +26,7 @@ import email.policy
 from email.message import EmailMessage
 
 import pytest
-from dreamjob.db.connection import query_all
+from dreamjob.db.connection import query_all, write_tx
 from dreamjob.db.repositories import admin as admin_repo
 from dreamjob.db.repositories import pipeline_cards as repo
 from dreamjob.mail import job_alerts
@@ -166,6 +166,37 @@ def test_a_pass_feeds_the_live_campaign_and_a_repeat_creates_nothing() -> None:
     assert again["new_vacancies"] == 0 and again["notifications"] == 0
     assert "after:" in mailbox.queries[1]
     assert len(repo.list_notifications(seeker_id, kind="new_vacancy")) == 2
+
+
+def test_a_late_repeat_reaches_a_campaign_started_since_the_first_alert() -> None:
+    campaign = seed_campaign("alerts-late@example.test")
+    html = LINKEDIN_HTML  # own postings: the database is shared with the other tests
+    for old, new in (("3901234567", "3977000001"), ("3907654321", "3977000002"),
+                     ("Northwind", "Latecomer"), ("Contoso", "Tardive")):
+        html = html.replace(old, new)
+    first = _message("LinkedIn <jobalerts-noreply@linkedin.com>", html)
+    repeat = _message("LinkedIn <jobalerts-noreply@linkedin.com>", html)
+    for message, day in ((first, "01"), (repeat, "22")):
+        del message["Date"]
+        message["Date"] = f"{day} Oct 2026 08:00:00 +0000"
+    account = _account(campaign["seeker_id"])
+    job_alerts.ingest_account(account, backend=FakeMailbox({"m1": first}))
+    ids = [r["vacancy_id"] for r in query_all(
+        "SELECT vacancy_id FROM opportunity WHERE campaign_id = ?", (campaign["campaign_id"],))]
+    assert len(ids) == 2
+    with write_tx() as conn:
+        conn.execute("DELETE FROM opportunity WHERE campaign_id = ? AND vacancy_id = ?",
+                     (campaign["campaign_id"], ids[0]))
+        conn.execute("UPDATE vacancy SET collected_at = '2026-10-01T09:00:00+00:00'"
+                     " WHERE id IN (?, ?)", ids)
+
+    report = job_alerts.ingest_account(account, backend=FakeMailbox({"m2": repeat}))
+
+    assert report["new_vacancies"] == 0, "a repeat is not a new vacancy"
+    assert report["opportunities_added"] == 1, "only the campaign missing it gets it"
+    after = [r["vacancy_id"] for r in query_all(
+        "SELECT vacancy_id FROM opportunity WHERE campaign_id = ?", (campaign["campaign_id"],))]
+    assert sorted(after) == sorted(ids)
 
 
 def test_an_alert_whose_layout_changed_is_reported_not_silent() -> None:

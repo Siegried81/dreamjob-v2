@@ -1,4 +1,4 @@
-"""One vacancy row per dedup key: migration 160 and the writer around it (FR-184).
+"""One vacancy row per posting: migrations 160 and 161 and the writer around them (FR-184).
 
 An installed database held 242 dedup keys written twice, each pair from the
 same adapter.  The writer looks the key up and then inserts, in two
@@ -14,15 +14,18 @@ opportunities and provenance that point at them.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
+
 import pytest
 from dreamjob.config import get_settings
 from dreamjob.db import migrator
-from dreamjob.db.connection import insert_row, query_all, query_one, utcnow
+from dreamjob.db.connection import insert_row, query_all, query_one, utcnow, write_tx
 from dreamjob.db.driver import sqlite3
 from dreamjob.db.migrator import migrate
 from dreamjob.pipeline import dedup, knowledge_base
 
 UNIQUE_MIGRATION = "160"
+ALERT_MIGRATION = "161"
 
 POSTING = {
     "title": "Data Engineer",
@@ -51,27 +54,39 @@ def db(tmp_path, monkeypatch):
 
 @pytest.fixture()
 def pre_160_db(tmp_path, monkeypatch):
-    """A scratch database migrated up to 159, with 160 pending.
+    """A scratch database migrated up to 159, with 160 pending and nothing after it.
 
     Later migrations are left out while seeding, so the duplicates can be
     written the way an installed database holds them, and put back for the
     ``migrate()`` call the test makes.
     """
-    _use_scratch_db(tmp_path, monkeypatch)
-    every = migrator.discover()
-    monkeypatch.setattr(migrator, "discover", lambda: [m for m in every if m[0] < UNIQUE_MIGRATION])
-    migrate()
-    monkeypatch.setattr(migrator, "discover", lambda: every)
+    _pending(UNIQUE_MIGRATION, tmp_path, monkeypatch)
     yield
     get_settings.cache_clear()
+
+
+@pytest.fixture()
+def pre_161_db(tmp_path, monkeypatch):
+    """A scratch database migrated up to 160, with 161 pending and nothing after it."""
+    _pending(ALERT_MIGRATION, tmp_path, monkeypatch)
+    yield
+    get_settings.cache_clear()
+
+
+def _pending(version: str, tmp_path, monkeypatch) -> None:
+    _use_scratch_db(tmp_path, monkeypatch)
+    every = migrator.discover()
+    monkeypatch.setattr(migrator, "discover", lambda: [m for m in every if m[0] < version])
+    migrate()
+    monkeypatch.setattr(migrator, "discover", lambda: [m for m in every if m[0] <= version])
 
 
 def _vacancies() -> list[dict]:
     return query_all("SELECT * FROM vacancy ORDER BY collected_at")
 
 
-def _write(posting: dict) -> knowledge_base.WriteOutcome | None:
-    return knowledge_base.KnowledgeBaseWriter(adapter_key="board.eures").write(
+def _write(posting: dict, adapter_key="board.eures") -> knowledge_base.WriteOutcome | None:
+    return knowledge_base.KnowledgeBaseWriter(adapter_key=adapter_key).write(
         {"entity_type": "vacancy", "data": dict(posting), "confidence": 0.8}
     )
 
@@ -143,6 +158,33 @@ def test_the_database_refuses_a_second_row_for_one_key(db):
         insert_row("vacancy", {"title": "A", "dedup_key": "k", "collected_at": utcnow()})
     insert_row("vacancy", {"title": "B", "collected_at": utcnow()})
     insert_row("vacancy", {"title": "B", "collected_at": utcnow()})  # no key, no identity
+
+
+@pytest.mark.parametrize(
+    ("adapter_key", "change", "rows"),
+    [
+        ("alert.linkedin", {}, 1),
+        ("alert.linkedin", {"title": "Office Manager"}, 2),
+        ("alert.linkedin", {"location": "Antwerpen"}, 2),
+        ("alert.linkedin", {"source_url": "https://example.com/jobs/2"}, 2),
+        ("alert.linkedin", {"location": None}, 1),
+        ("ats.workday", {}, 2),
+    ],
+)
+def test_an_alert_repeated_three_weeks_later_is_the_same_posting(db, adapter_key, change, rows):
+    """The repeat carries the new e-mail's date, so its key differs, and the
+    first row is past the freshness cutoff of the fuzzy comparison."""
+    # A repeat with no place comes from a card that never had one.
+    first = _write({**POSTING, "location": None} if change == {"location": None} else POSTING,
+                   adapter_key)
+    with write_tx() as conn:
+        conn.execute("UPDATE vacancy SET collected_at = ?",
+                     ((datetime.now(UTC) - timedelta(days=21)).isoformat(timespec="seconds"),))
+
+    second = _write({**POSTING, "posted_at": "2026-10-22", **change}, adapter_key)
+
+    assert len(_vacancies()) == rows
+    assert second is not None and (second.entity_id == first.entity_id) is (rows == 1)
 
 
 # ---------------------------------------------------------------------------
@@ -227,3 +269,66 @@ def test_migration_160_moves_what_pointed_at_the_deleted_row(pre_160_db):
     assert query_one("SELECT entity_id FROM provenance WHERE id = ?", (provenance,))["entity_id"] == new
     assert query_one("SELECT COUNT(*) AS n FROM embedding WHERE entity_id = ?", (old,))["n"] == 0
     assert query_one("SELECT COUNT(*) AS n FROM opportunity")["n"] == 4
+
+
+# ---------------------------------------------------------------------------
+# Migration 161 on postings that alerts repeated weeks apart
+# ---------------------------------------------------------------------------
+
+
+def test_migration_161_folds_repeated_alerts_and_nothing_else(pre_161_db):
+    company = insert_row("company", {"name": "Zephyr", "normalised_name": "zephyr",
+                                     "collected_at": utcnow()})
+    keys = iter(range(100))
+
+    def vacancy(day: int, **values) -> str:
+        return insert_row("vacancy", {
+            "title": "Data Engineer", "location": "Gent", "company_id": company,
+            "source_url": "https://example.com/jobs/1", "source_adapter": "alert.linkedin",
+            "dedup_key": f"k{next(keys)}", "collected_at": f"2026-10-{day:02d}T10:00:00+00:00",
+            **values,
+        })
+
+    first = vacancy(1, work_arrangement="remote")
+    second, newest = vacancy(9, work_arrangement="hybrid"), vacancy(20)
+    apart = {
+        vacancy(2, title="Analyst"), vacancy(2, location="Antwerpen"),
+        vacancy(2, source_url="https://example.com/jobs/2"),
+        vacancy(2, company_id=None), vacancy(3, company_id=None),
+        vacancy(2, source_url=None), vacancy(3, source_url=None),
+        vacancy(2, source_adapter="ats.workday"), vacancy(3, source_adapter="ats.workday"),
+    }
+    seeker, (alone_in, twin_in, old_in, both_in, plain_in, card_in) = (
+        _seeker_and_campaigns(6))
+    moved = _opportunity(seeker, alone_in, first)
+    # What someone acted on keeps the link, not the untouched copy on the newest row.
+    _opportunity(seeker, twin_in, newest)
+    _opportunity(seeker, twin_in, first)
+    tagged = _opportunity(seeker, twin_in, second, tags=["call back"])
+    # Both acted on: the newest row's own keeps the link, the other is kept without one.
+    chosen = _opportunity(seeker, both_in, newest, selected=1)
+    rejected = _opportunity(seeker, both_in, first, user_status="not_interested")
+    untouched = _opportunity(seeker, plain_in, newest)
+    _opportunity(seeker, plain_in, first)
+    # Status still "new", but a card is built on it and would cascade away.
+    carded = _opportunity(seeker, card_in, first)
+    card = insert_row("pipeline_card", {
+        "job_seeker_id": seeker, "opportunity_id": carded, "stage": "sent",
+        "created_at": utcnow(), "updated_at": utcnow(),
+    })
+    _opportunity(seeker, card_in, newest)
+    # Two older rows and none on the newest: only one can follow.
+    pinned = _opportunity(seeker, old_in, first, pinned=1)
+    _opportunity(seeker, old_in, second)
+
+    assert migrate() == [ALERT_MIGRATION]
+
+    assert {r["id"] for r in _vacancies()} == {newest} | apart
+    links = {r["id"]: r["vacancy_id"] for r in query_all("SELECT id, vacancy_id FROM opportunity")}
+    assert links == {
+        moved: newest, tagged: newest, pinned: newest, untouched: newest, chosen: newest,
+        rejected: None, carded: newest,
+    }
+    assert query_one("SELECT id FROM pipeline_card WHERE id = ?", (card,))
+    kept = query_one("SELECT work_arrangement FROM vacancy WHERE id = ?", (newest,))
+    assert kept["work_arrangement"] == "hybrid", "the latest known value is carried over"
