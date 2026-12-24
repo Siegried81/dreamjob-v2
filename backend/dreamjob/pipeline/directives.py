@@ -324,6 +324,20 @@ class LocationDirectives(_Group):
     max_commute_minutes: int | None = Field(default=None, ge=0, le=600)
     commute_mode: CommuteMode = CommuteMode.CAR
 
+    def scope_countries(self) -> set[str]:
+        """Countries a job may be in; the places' own countries when none is listed.
+
+        The editor saves a picked place with its ``country_code`` but leaves
+        ``countries`` to the person, so an empty list is not "no country".
+        """
+        codes = {c.upper() for c in self.countries}
+        if not codes:
+            places = [*self.areas, *([self.home_location] if self.home_location else [])]
+            codes = {p.country_code.upper() for p in places if p.country_code}
+        if self.willing_to_relocate:
+            codes |= {c.upper() for c in self.relocation_countries}
+        return codes
+
     def effective_radius_km(self) -> float | None:
         """Radius implied by the commute tolerance, for sources with radius search."""
         if self.max_commute_minutes is None:
@@ -1301,9 +1315,7 @@ def location_matches(
     if remote and "remote" in arrangements:
         return True
 
-    countries = {c.upper() for c in directives.countries}
-    if directives.willing_to_relocate:
-        countries |= {c.upper() for c in directives.relocation_countries}
+    countries = directives.scope_countries()
 
     areas = [a for a in directives.areas if a.is_geocoded]
     home = directives.home_location

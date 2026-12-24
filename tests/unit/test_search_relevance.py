@@ -17,6 +17,7 @@ failure that produced 43,400 opportunities from 9,000 km away.
 
 from __future__ import annotations
 
+import pytest
 from dreamjob.pipeline.directives import (
     DirectiveSetPayload,
     JobContentDirectives,
@@ -356,3 +357,26 @@ def test_the_history_still_decides_when_the_dream_job_is_silent():
     proposal = propose_directives(_COMPOSITE, None, _PROFILE)
     # composite said director -> manager..vp, as before.
     assert proposal.directives.job_content.seniority_max is Seniority.VP
+
+
+@pytest.mark.parametrize(
+    ("title", "body", "expected"),
+    [
+        ("Accountant", "Je rapporteert aan de Finance Manager.", None),
+        ("Network Engineer", "Vous serez responsable de la conception.", None),
+        ("Data Engineer", "Je bouwt mee aan een intern dataplatform.", None),
+        ("Data Architect", "Je werkt nauw samen met de Chief Data Officer.", None),
+        ("Service Desk Engineer", "We zoeken een Medior engineer.", "medior"),
+        ("Data Analyst", "Poste ouvert aux profils débutants.", "junior"),
+        ("Finance Manager", "Junior profiles welcome.", "manager"),
+        ("Data Internship", None, "intern"),
+        ("Marketing Assistant", "This is a 6-month internship.", "intern"),
+    ],
+)
+def test_a_body_does_not_lend_the_job_someone_elses_level(
+    title: str, body: str | None, expected: str | None
+) -> None:
+    """A level named in the body usually describes someone other than the hire."""
+    from dreamjob.pipeline.opportunities import infer_seniority
+
+    assert infer_seniority(title, body) == expected

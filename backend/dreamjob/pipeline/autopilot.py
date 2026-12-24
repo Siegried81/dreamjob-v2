@@ -19,8 +19,8 @@ The chain
 2. **Dream-job model** (FR-128) — turn the free-text statement into structure.
    Absent a statement this step is skipped, not failed: it is the one input a
    profile can legitimately be missing.
-3. **Directives** (FR-147) — propose a full directive set from the profile and
-   *save it*. The proposal function already existed; nothing ever called it on
+3. **Directives** (FR-147) — use the criteria the job seeker saved; when there
+   are none, propose a full directive set from the profile and *save it*. The proposal function already existed; nothing ever called it on
    the job seeker's behalf, so the largest decision surface in the product sat
    between the user and their first result.
 4. **Campaign** (FR-161) — create it from the saved directives.
@@ -53,7 +53,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import asdict, dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from dreamjob.db.connection import (
     from_json,
@@ -68,6 +68,9 @@ from dreamjob.db.repositories import directives as directives_repo
 from dreamjob.db.repositories import pipeline_cards as notify_repo
 from dreamjob.jobs.runner import JobCancelled, JobContext, runner
 from dreamjob.pipeline.planning import DEFAULT_AUTOPILOT_CAPS
+
+if TYPE_CHECKING:
+    from dreamjob.pipeline.directives import DirectiveSetPayload
 
 log = logging.getLogger(__name__)
 
@@ -143,7 +146,7 @@ class AutopilotOptions:
     max_reuse_age_days: int | None = None
     #: Campaign name; a sensible one is derived when omitted.
     campaign_name: str | None = None
-    #: Name for the saved directive set.
+    #: Name for a proposed directive set; unused when the seeker saved their own.
     directive_name: str | None = None
 
     @classmethod
@@ -346,12 +349,12 @@ async def autopilot_worker(ctx: JobContext):
         _save(ctx, checkpoint, report)
         done = 2
 
-    # --- 3. directives: propose and SAVE ----------------------------------
+    # --- 3. directives: the seeker's own, or propose and SAVE ----------------------------------
     if "directive_set_id" not in checkpoint:
         _stage(ctx, done, "directives")
         yield
         directive_set_id, directive_name = await asyncio.to_thread(
-            _save_proposed_directives, seeker_id, options
+            _directives_for_run, seeker_id, options
         )
         checkpoint["directive_set_id"] = directive_set_id
         report["directives"] = {"id": directive_set_id, "name": directive_name}
@@ -470,17 +473,30 @@ def _build_dream_job(job_seeker_id: str, options: AutopilotOptions) -> dict | No
         return None
 
 
-def _save_proposed_directives(
+def _directives_for_run(
     job_seeker_id: str, options: AutopilotOptions
 ) -> tuple[str, str]:
-    """Propose directives from the profile and persist them (FR-147, FR-148).
+    """The seeker's saved directives, or a saved proposal (FR-147, FR-148).
+
+    What the person asked for wins over what the profile suggests: a level and
+    a home read off a CV are guesses.
 
     This is the step that used to be a decision the user had to make before
     they could see a single result. The proposal is deterministic and traced to
     profile fields (CR-405); saving it gives the campaign something to plan
     with, and the user can edit or replace it at any time.
     """
-    from dreamjob.pipeline.directives import propose_directives  # noqa: PLC0415
+    from dreamjob.pipeline.directives import (  # noqa: PLC0415
+        coerce_directive_payload,
+        propose_directives,
+    )
+
+    saved = directives_repo.latest_saved_by_seeker(job_seeker_id)
+    if saved:
+        own = coerce_directive_payload(saved)
+        if _keep_discretion(job_seeker_id, own):
+            return directives_repo.create(job_seeker_id, own), own.name
+        return str(saved["id"]), str(saved["name"])
 
     composite = directives_repo.latest_composite_profile(job_seeker_id)
     dream = directives_repo.latest_dream_job_model(job_seeker_id)
@@ -493,10 +509,33 @@ def _save_proposed_directives(
     # Keep the provenance the proposal computed so the directive screen can
     # still show where every value came from (FR-147).
     notes = payload.notes_to_ai or ""
-    marker = "Proposed automatically from the profile (FR-147)."
+    marker = directives_repo.AUTO_PROPOSED_NOTE
     payload.notes_to_ai = f"{notes}\n{marker}".strip() if notes else marker
-    directive_set_id = directives_repo.create(job_seeker_id, payload)
+    _keep_discretion(job_seeker_id, payload)
+    directive_set_id = directives_repo.create(job_seeker_id, payload, proposed=True)
     return directive_set_id, name
+
+
+def _keep_discretion(job_seeker_id: str, payload: DirectiveSetPayload) -> bool:
+    """Carry the newest set's discretion exclusions into ``payload`` (FR-385).
+
+    They are switched on per set, so a run on another set would contact the
+    employer the person asked to keep out.  Returns whether anything was added.
+    """
+    from dreamjob.pipeline.directives import coerce_directive_set  # noqa: PLC0415
+
+    sets = directives_repo.list_for_seeker(job_seeker_id)
+    newest = coerce_directive_set(sets[0]) if sets else None
+    if newest is None or not newest.discretion_mode:
+        return False
+    added = not payload.discretion_mode
+    payload.discretion_mode = True
+    for column in ("discretion_excluded_companies", "discretion_excluded_contacts"):
+        kept = getattr(payload, column)
+        missing = [entry for entry in getattr(newest, column) if entry not in kept]
+        kept.extend(missing)
+        added = added or bool(missing)
+    return added
 
 
 def _default_directive_name(composite: dict | None, profile: dict | None) -> str:

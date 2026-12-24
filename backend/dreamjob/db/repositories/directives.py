@@ -25,7 +25,11 @@ from dreamjob.db.connection import (
     update_row,
     utcnow,
 )
-from dreamjob.pipeline.directives import DirectiveSetPayload, to_columns
+from dreamjob.pipeline.directives import DirectiveSetPayload, coerce_directive_set, to_columns
+
+#: Written in ``notes_to_ai`` of a set autopilot proposed, which is how it is
+#: told apart from one the seeker saved.
+AUTO_PROPOSED_NOTE = "Proposed automatically from the profile (FR-147)."
 
 _JSON_COLUMNS = (
     "job_content",
@@ -60,13 +64,26 @@ def next_version(job_seeker_id: str, name: str) -> int:
     return int(row["v"] or 0) + 1 if row else 1
 
 
-def create(job_seeker_id: str, payload: DirectiveSetPayload) -> str:
+def _columns_saved_by_seeker(payload: DirectiveSetPayload) -> dict[str, Any]:
+    """The payload's columns without autopilot's note.
+
+    The edit screen posts the note back with the rest, and an edited proposal is
+    the seeker's own set from then on.
+    """
+    values = to_columns(payload)
+    notes = (values.get("notes_to_ai") or "").replace(AUTO_PROPOSED_NOTE, "").strip()
+    values["notes_to_ai"] = notes or None
+    return values
+
+
+def create(job_seeker_id: str, payload: DirectiveSetPayload, *, proposed: bool = False) -> str:
     """Store a new directive set, versioned within its name (FR-148).
 
     The version is allocated in the insert's own transaction, so two saves
-    racing on the same name cannot take the same number.
+    racing on the same name cannot take the same number.  ``proposed`` marks a
+    set autopilot wrote, see :data:`AUTO_PROPOSED_NOTE`.
     """
-    values = to_columns(payload)
+    values = to_columns(payload) if proposed else _columns_saved_by_seeker(payload)
     values.update({"job_seeker_id": job_seeker_id, "created_at": utcnow()})
     return insert_row_versioned(
         "directive_set",
@@ -112,6 +129,37 @@ def list_for_seeker(job_seeker_id: str, *, all_versions: bool = False) -> list[d
     return [r for r in (_decode(row) for row in query_all(sql, (job_seeker_id,))) if r]
 
 
+def _location_is_usable(row: dict[str, Any]) -> bool:
+    """Can the location gate (FR-144) let a job with a known country through?
+
+    It can when a country is known, or when no place is given at all, which
+    means anywhere.  A place without a country rejects every such job.
+    """
+    location = coerce_directive_set(row).location
+    return bool(location.scope_countries() or not (location.areas or location.home_location))
+
+
+def latest_saved_by_seeker(job_seeker_id: str) -> dict[str, Any] | None:
+    """The newest criteria the seeker saved themselves, or ``None``.
+
+    Sets autopilot proposed are skipped: they are guesses, and the newest guess
+    must not replace what the person asked for.  So is a set whose location
+    never resolved to a country, because the location gate rejects every placed
+    job against it; the older version is used instead.
+    """
+    rows = list_for_seeker(job_seeker_id, all_versions=True)
+    rows.sort(key=lambda r: str(r["created_at"]), reverse=True)
+    return next(
+        (
+            r
+            for r in rows
+            if AUTO_PROPOSED_NOTE not in (r.get("notes_to_ai") or "")
+            and _location_is_usable(r)
+        ),
+        None,
+    )
+
+
 def list_versions(job_seeker_id: str, name: str) -> list[dict[str, Any]]:
     rows = query_all(
         "SELECT * FROM directive_set WHERE job_seeker_id = ? AND name = ? ORDER BY version DESC",
@@ -127,12 +175,14 @@ def update_in_place(
     current = get(directive_set_id, job_seeker_id)
     if current is None:
         return None
-    values = to_columns(payload)
+    values = _columns_saved_by_seeker(payload)
     if values["name"] != current["name"]:
         # A rename moves the row into another name's version line; keeping the
         # old number would collide with a version that name already carries and
         # the set would drop out of the latest-per-name listing.
         values["version"] = next_version(job_seeker_id, values["name"])
+    # The newest set is the one searched with, and an edit is a new choice.
+    values["created_at"] = utcnow()
     update_row("directive_set", directive_set_id, values)
     return get(directive_set_id, job_seeker_id)
 

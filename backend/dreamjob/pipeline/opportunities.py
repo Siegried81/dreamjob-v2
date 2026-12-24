@@ -112,8 +112,19 @@ _SENIORITY_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (dir_mod.Seniority.SENIOR.value, re.compile(r"\b(senior|sr\.?|ervaren|confirm[ée])\b", re.I)),
     (dir_mod.Seniority.MEDIOR.value, re.compile(r"\b(medior|mid[- ]level)\b", re.I)),
     (dir_mod.Seniority.JUNIOR.value, re.compile(
-        r"\b(junior|jr\.?|graduate|starter|entry[- ]level|debutant)\b", re.I)),
+        r"\b(junior|jr\.?|graduate|starter|entry[- ]level|d[ée]butante?s?)\b", re.I)),
     (dir_mod.Seniority.INTERN.value, re.compile(r"\b(intern(ship)?|stagiair|stagiaire)\b", re.I)),
+]
+
+#: Levels the body of an advert may state.  Higher ones are read from the title
+#: only: in a body they are nearly always someone else ("je rapporteert aan de
+#: Finance Manager", "samen met de CFO") or a verb ("lead the design", "vous
+#: serez responsable de").  A bare "intern" is out too: in Dutch it means
+#: "internal".
+_BODY_LEVELS = {"senior", "medior", "junior"}
+_BODY_SENIORITY_PATTERNS = [
+    *((level, pattern) for level, pattern in _SENIORITY_PATTERNS if level in _BODY_LEVELS),
+    (dir_mod.Seniority.INTERN.value, re.compile(r"\b(internship|stagiair|stagiaire)\b", re.I)),
 ]
 
 _ARRANGEMENT_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
@@ -171,11 +182,15 @@ def infer_function_family(*texts: str | None) -> str | None:
 
 
 def infer_seniority(*texts: str | None) -> str | None:
-    """FR-261: seniority, most senior signal first so 'Senior Director' is director."""
-    for text in texts:
+    """FR-261: seniority, from the title first, then the body.
+
+    Most senior signal first, so 'Senior Director' is director.  Texts after
+    the title are read with :data:`_BODY_SENIORITY_PATTERNS`.
+    """
+    for position, text in enumerate(texts):
         if not text:
             continue
-        for level, pattern in _SENIORITY_PATTERNS:
+        for level, pattern in _BODY_SENIORITY_PATTERNS if position else _SENIORITY_PATTERNS:
             if pattern.search(text):
                 return level
     return None
@@ -665,7 +680,9 @@ def prune_irrelevant(
         from dreamjob.db.repositories import directives as directive_repo  # noqa: PLC0415
 
         ordered = directive_repo.list_for_seeker(job_seeker_id)
-        latest = ordered[0] if ordered else None
+        latest = directive_repo.latest_saved_by_seeker(job_seeker_id) or (
+            ordered[0] if ordered else None
+        )
 
     for campaign in campaigns:
         if campaign is None:

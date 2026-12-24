@@ -176,7 +176,9 @@ def generate_advice(
         }
 
     sets = directive_repo.list_for_seeker(job_seeker_id)
-    directive_set = sets[0] if sets else None
+    directive_set = directive_repo.latest_saved_by_seeker(job_seeker_id) or (
+        sets[0] if sets else None
+    )
     dream = repo.dream_job_summary(job_seeker_id)
 
     user = (
@@ -364,7 +366,8 @@ def apply_advice(job_seeker_id: str, advice_id: str) -> dict[str, Any]:
     sets = directive_repo.list_for_seeker(job_seeker_id)
     if not sets:
         raise ValueError("There is no directive set to redirect")
-    current = directive_repo.get(sets[0]["id"], job_seeker_id)
+    newest = directive_repo.latest_saved_by_seeker(job_seeker_id) or sets[0]
+    current = directive_repo.get(newest["id"], job_seeker_id)
     if current is None:
         raise ValueError("The current directive set could not be read")
 

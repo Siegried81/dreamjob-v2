@@ -66,7 +66,7 @@ def recorder(monkeypatch: pytest.MonkeyPatch) -> dict:
     monkeypatch.setattr(autopilot, "_build_dream_job", lambda s, o: _stage("dream_job", {"id": "dream1"}))
     monkeypatch.setattr(
         autopilot,
-        "_save_proposed_directives",
+        "_directives_for_run",
         lambda s, o: _stage("directives", ("dir1", "Autopilot directives")),
     )
     monkeypatch.setattr(
@@ -320,6 +320,174 @@ def test_max_reuse_age_threads_from_options_into_planning(seeker, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
+# The seeker's own criteria win over a proposal (FR-147)
+# ---------------------------------------------------------------------------
+
+
+def _save_set(
+    seeker_id: str, at: str, *, name: str = "Mine", version: int = 1,
+    location: dict | None = None, notes: str | None = None,
+) -> str:
+    return insert_row(
+        "directive_set",
+        {
+            "job_seeker_id": seeker_id,
+            "name": name,
+            "version": version,
+            "location": location or {},
+            "notes_to_ai": notes,
+            "created_at": at,
+        },
+    )
+
+
+def test_a_run_uses_the_saved_criteria_not_a_newer_guess(seeker: str, profile: str) -> None:
+    """What the person asked for beats what the profile suggests."""
+    from dreamjob.db.repositories import directives as repo
+    from dreamjob.pipeline import autopilot
+
+    mine = _save_set(seeker, "2026-10-19T10:00:00+00:00", location={"countries": ["BE"]})
+    # A later version whose only place never geocoded rejects every placed job.
+    _save_set(
+        seeker, "2026-11-18T10:00:00+00:00", version=2,
+        location={"areas": [{"label": "Some course", "latitude": None, "longitude": None}]},
+    )
+    _save_set(
+        seeker, "2026-12-24T10:00:00+00:00", name="Autopilot directives",
+        location={"countries": ["US"]}, notes=repo.AUTO_PROPOSED_NOTE,
+    )
+
+    assert autopilot._directives_for_run(seeker, autopilot.AutopilotOptions()) == (mine, "Mine")
+    assert len(repo.list_for_seeker(seeker, all_versions=True)) == 3
+
+
+def test_an_anywhere_search_and_an_edited_set_are_choices(seeker: str) -> None:
+    """No place at all means anywhere; saving an older set again makes it current."""
+    from dreamjob.db.repositories import directives as repo
+    from dreamjob.pipeline.directives import coerce_directive_payload
+
+    belgium = _save_set(seeker, "2026-10-01T10:00:00+00:00", location={"countries": ["BE"]})
+    anywhere = _save_set(seeker, "2026-11-01T10:00:00+00:00", name="Anywhere")
+    assert repo.latest_saved_by_seeker(seeker)["id"] == anywhere
+
+    repo.update_in_place(belgium, seeker, coerce_directive_payload(repo.get(belgium, seeker)))
+    assert repo.latest_saved_by_seeker(seeker)["id"] == belgium
+
+
+def test_a_picked_place_counts_as_its_country(seeker: str) -> None:
+    from dreamjob.db.repositories import directives as repo
+    from dreamjob.pipeline.directives import location_matches
+
+    ghent = {"label": "Ghent", "latitude": 51.05, "longitude": 3.72, "country_code": "BE"}
+    picked = _save_set(seeker, "2026-10-01T10:00:00+00:00", location={"areas": [ghent]})
+    saved = repo.latest_saved_by_seeker(seeker)
+    assert saved["id"] == picked
+    assert location_matches(saved, None, None, "BE")
+    assert not location_matches(saved, None, None, "DE")
+
+
+def test_a_run_keeps_the_employer_exclusion_of_the_newest_set(seeker: str) -> None:
+    """FR-385: a run on older criteria must not contact the current employer."""
+    from dreamjob.db.repositories import directives as repo
+    from dreamjob.pipeline import autopilot
+    from dreamjob.pipeline.directives import is_excluded
+
+    mine = _save_set(seeker, "2026-10-01T10:00:00+00:00", location={"countries": ["BE"]})
+    guess = _save_set(
+        seeker, "2026-12-01T10:00:00+00:00", name="Guess", notes=repo.AUTO_PROPOSED_NOTE
+    )
+    repo.update_columns(guess, seeker, {
+        "discretion_mode": 1,
+        "discretion_excluded_companies": [{"name": "Acme", "reason": "current_employer"}],
+    })
+
+    used, name = autopilot._directives_for_run(seeker, autopilot.AutopilotOptions())
+    row = repo.get(used, seeker)
+    assert (name, row["location"]["countries"]) == ("Mine", ["BE"])
+    assert is_excluded(row, "Acme")
+    assert not is_excluded(repo.get(mine, seeker), "Acme")
+    # The copy is now the newest set, so the next run reuses it.
+    assert autopilot._directives_for_run(seeker, autopilot.AutopilotOptions())[0] == used
+
+
+def test_the_clean_up_judges_by_the_saved_criteria(
+    seeker: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dreamjob.db.repositories import directives as repo
+    from dreamjob.pipeline import opportunities
+
+    campaign = _campaign_row(seeker)
+    _save_set(seeker, "2027-01-01T10:00:00+00:00", location={"countries": ["BE"]})
+    _save_set(
+        seeker, "2027-02-01T10:00:00+00:00", name="Guess",
+        location={"countries": ["US"]}, notes=repo.AUTO_PROPOSED_NOTE,
+    )
+    judged: list = []
+    monkeypatch.setattr(
+        opportunities.repo, "iter_for_relevance", lambda *a, **k: iter([{"id": "o1"}])
+    )
+    monkeypatch.setattr(
+        opportunities, "_judge_batch",
+        lambda batch, ids, directives, report, doomed: judged.append(directives.location.countries),
+    )
+    opportunities.prune_irrelevant(seeker, campaign)
+    assert judged == [["BE"]]
+
+
+def test_accepted_advice_changes_the_saved_criteria(
+    seeker: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dreamjob.db.repositories import directives as repo
+    from dreamjob.postapp import redirection
+
+    _save_set(seeker, "2026-10-01T10:00:00+00:00", location={"countries": ["BE"]})
+    _save_set(
+        seeker, "2026-12-01T10:00:00+00:00", name="Guess",
+        location={"countries": ["US"]}, notes=repo.AUTO_PROPOSED_NOTE,
+    )
+    patched: list = []
+
+    def stop(current: dict, *_a: object) -> None:
+        patched.append(current["name"])
+        raise RuntimeError("far enough")
+
+    advice = {"status": "open", "directive_patch": '{"a": 1}', "headline": "h"}
+    monkeypatch.setattr(redirection.repo, "advice_by_id", lambda *_a: advice)
+    monkeypatch.setattr(redirection, "_patched_payload", stop)
+    with pytest.raises(RuntimeError, match="far enough"):
+        redirection.apply_advice(seeker, "advice")
+    assert patched == ["Mine"]
+
+
+def test_the_continuous_campaign_proposal_is_not_a_choice(seeker: str, profile: str) -> None:
+    from dreamjob.db.repositories import campaigns as campaign_repo
+    from dreamjob.db.repositories import directives as repo
+
+    assert campaign_repo.get_or_create_continuous_campaign(seeker)
+    assert repo.list_for_seeker(seeker)
+    assert repo.latest_saved_by_seeker(seeker) is None
+
+
+def test_a_run_without_saved_criteria_still_saves_a_proposal(seeker: str, profile: str) -> None:
+    from dreamjob.db.repositories import directives as repo
+    from dreamjob.pipeline import autopilot
+
+    saved_id, _ = autopilot._directives_for_run(seeker, autopilot.AutopilotOptions())
+    assert repo.AUTO_PROPOSED_NOTE in repo.get(saved_id, seeker)["notes_to_ai"]
+    assert repo.latest_saved_by_seeker(seeker) is None
+
+    # Edited and saved by the person, the same set becomes theirs.
+    from dreamjob.pipeline.directives import coerce_directive_payload
+
+    payload = coerce_directive_payload(repo.get(saved_id, seeker))
+    payload.location.countries = ["BE"]
+    repo.update_in_place(saved_id, seeker, payload)
+    assert repo.latest_saved_by_seeker(seeker)["id"] == saved_id
+    edited = repo.create(seeker, payload)
+    assert repo.AUTO_PROPOSED_NOTE not in (repo.get(edited, seeker)["notes_to_ai"] or "")
+
+
+# ---------------------------------------------------------------------------
 # The collection child's outcome decides the run's outcome (D1-D4)
 # ---------------------------------------------------------------------------
 
@@ -387,7 +555,7 @@ def chain(monkeypatch: pytest.MonkeyPatch) -> dict:
     monkeypatch.setattr(autopilot, "_build_composite", lambda s, o: {"id": "comp1", "version": 1})
     monkeypatch.setattr(autopilot, "_build_dream_job", lambda s, o: {"id": "dream1"})
     monkeypatch.setattr(
-        autopilot, "_save_proposed_directives", lambda s, o: ("dir1", "Autopilot directives")
+        autopilot, "_directives_for_run", lambda s, o: ("dir1", "Autopilot directives")
     )
     monkeypatch.setattr(autopilot, "_plan", lambda c, s, o: {"sources": 4})
     monkeypatch.setattr(autopilot, "_profile_companies", _fake_profile(calls))

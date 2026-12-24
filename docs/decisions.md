@@ -465,3 +465,32 @@ Migration 161 folds the repeats already stored. On a copy of the 24/12 database
 it removes 247 vacancies and 247 opportunities, none of which anyone had acted
 on. When a campaign holds several copies, the one acted on keeps the link. The
 deleted rows exist only in a backup made before it ran.
+
+## 2026-12-24: autopilot searches with the saved criteria
+
+Autopilot proposed new criteria from the profile on every run, even when the
+person had saved their own. On the installed database a saved search "up to
+medior, Belgium" was replaced by "senior to manager" with no country, and the
+run returned 65 jobs, none junior or medior, most of them abroad. It now uses
+the newest set the person saved or edited, and proposes one only when there is
+none. A set whose place never resolved to a country is skipped, since the
+location gate would reject every job with a known country; no place at all
+means anywhere and is kept. A new continuous campaign, the relevance clean-up
+and the redirection advice pick their set the same way; a continuous campaign
+that already exists keeps the set it was created with. Discretion exclusions
+on the newest set follow into the run, whichever set it uses. The location gate
+now takes the country of the picked places when none is listed: such a set used
+to reject every job with a known country, even inside its radius. A proposed set someone
+edits counts as theirs from then on.
+
+## 2026-12-24: levels above senior are read from the title only
+
+When a source states no seniority, it is inferred from the title, then from the
+first 1,500 characters of the advert. In the body, "manager", "director",
+"CFO" or "expert" is nearly always someone else or a verb, and the Dutch
+"intern" means internal. The body now only gives senior, medior, junior or
+an unambiguous internship, and the first three can still belong to a colleague ("de Senior Finance Manager"). On
+the 2,823 Belgian vacancies of the 24/12 backup, 148 lose the level the body
+gave them or get a lower one, and rows with no level go from 1,859 to 2,000.
+The seniority filter and the seniority part of the score change for those rows;
+stored opportunities change only when their campaign is synthesised again.

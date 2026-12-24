@@ -167,7 +167,9 @@ def get_or_create_continuous_campaign(job_seeker_id: str) -> str | None:
         (job_seeker_id,),
     )
 
-    directive = query_one(
+    from dreamjob.db.repositories import directives as directives_repo  # noqa: PLC0415
+
+    directive = directives_repo.latest_saved_by_seeker(job_seeker_id) or query_one(
         "SELECT id FROM directive_set WHERE job_seeker_id = ? "
         "ORDER BY created_at DESC, version DESC LIMIT 1",
         (job_seeker_id,),
@@ -223,7 +225,8 @@ def _proposed_directive_set(
         )
         payload = proposal.directives
         payload.name = CONTINUOUS_CAMPAIGN_NAME
-        return directives_repo.create(job_seeker_id, payload)
+        payload.notes_to_ai = directives_repo.AUTO_PROPOSED_NOTE
+        return directives_repo.create(job_seeker_id, payload, proposed=True)
     except Exception:  # noqa: BLE001 - no directives means no campaign, reported by the caller
         return None
 
