@@ -943,7 +943,7 @@ async def _run_batch(ctx: JobContext) -> AsyncIterator[dict[str, Any]]:
                     ctx.record_error(f"{opportunity_id}: {record['error']}")
                 done.append(opportunity_id)
                 results.append(record)
-                ctx.progress(len(done), len(ids))
+                ctx.progress(len(done), len(ids), defer=True)
                 ctx.save_checkpoint(done=done, results=results[-500:])
                 yield record
     finally:

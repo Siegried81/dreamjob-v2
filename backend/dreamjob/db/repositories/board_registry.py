@@ -59,7 +59,7 @@ import logging
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from dreamjob.db.connection import new_id, query_all, query_one, utcnow, write_tx
+from dreamjob.db.connection import check_identifiers, new_id, query_all, query_one, utcnow, write_tx
 
 log = logging.getLogger(__name__)
 
@@ -274,6 +274,7 @@ def upsert(row: dict) -> str:
         values.setdefault("consecutive_failures", 0)
         values["id"] = new_id()
         values["first_seen"] = row.get("first_seen") or now
+        check_identifiers(values)
         columns = ", ".join(values)
         marks = ", ".join("?" for _ in values)
         with write_tx() as conn:
@@ -283,6 +284,7 @@ def upsert(row: dict) -> str:
             )
         return str(values["id"])
 
+    check_identifiers(values)
     assignments = ", ".join(f"{k} = ?" for k in values)
     with write_tx() as conn:
         conn.execute(

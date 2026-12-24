@@ -1715,8 +1715,8 @@ async def employer_kind_worker(ctx: Any) -> None:
         return
 
     def progressed(batch_done: int, _total: int, report: EmployerResolutionReport) -> None:
+        ctx.progress(done + batch_done, len(company_ids), defer=True)
         ctx.save_checkpoint(done=done + batch_done, report=report.as_dict())
-        ctx.progress(done + batch_done, len(company_ids))
 
     await ctx.checkpoint_barrier()
     report = await resolve_many(

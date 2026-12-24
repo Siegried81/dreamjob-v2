@@ -194,3 +194,93 @@ def test_contacts_discovery_reports_incremental_progress(
 
         final_report = terminal.get("report") or {}
         assert final_report.get("companies_visited") == 4, final_report
+
+
+def test_a_deferred_tick_rides_in_the_checkpoint_write(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The total and the report must land together, or a poll sees one without the other.
+
+    Written as two transactions, a poll that falls between them reads
+    ``total=4`` beside an empty report.
+    """
+    from dreamjob.jobs import runner as runner_module
+
+    writes: list[dict] = []
+    monkeypatch.setattr(
+        runner_module, "update_row", lambda _table, _id, values: writes.append(dict(values))
+    )
+    ctx = runner_module.JobContext(job_id="job")
+
+    ctx.progress(0, 4, defer=True)
+    assert writes == []
+
+    ctx.save_checkpoint(report={"scope": "all"})
+    assert len(writes) == 1
+    assert writes[0]["progress_total"] == 4 and writes[0]["progress_done"] == 0
+    assert "all" in writes[0]["checkpoint"]
+
+    # Without ``defer`` a new denominator is still written at once.
+    ctx.progress(1, 5)
+    assert writes[-1] == {"progress_done": 1, "progress_total": 5}
+
+
+def test_the_backfill_worker_writes_its_total_with_its_report(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The e-mail backfill publishes its start tick the same way: one write, not two."""
+    from dreamjob.jobs import runner as runner_module
+    from dreamjob.pipeline import contact_email_backfill as backfill
+
+    writes: list[dict] = []
+    monkeypatch.setattr(
+        runner_module, "update_row", lambda _table, _id, values: writes.append(dict(values))
+    )
+
+    class _Report:
+        def as_dict(self) -> dict:
+            return {"considered": 3, "updated": 3}
+
+    async def _backfill(_seeker: str, *, limit: int, on_progress, **_options: object) -> _Report:
+        on_progress({"done": 0, "total": 3, "report": {"considered": 3}})
+        return _Report()
+
+    monkeypatch.setattr(backfill, "backfill_missing_emails", _backfill)
+    ctx = runner_module.JobContext(job_id="job", job_seeker_id="seeker", checkpoint={"options": {}})
+
+    async def run() -> None:
+        async for _ in backfill.contact_email_backfill_worker(ctx):
+            pass
+
+    asyncio.run(run())
+    start = [w for w in writes if w.get("progress_total") == 3]
+    assert len(start) == 1 and "considered" in start[0].get("checkpoint", ""), writes
+
+
+def test_no_worker_writes_the_bar_apart_from_its_checkpoint() -> None:
+    """Every ``ctx.progress`` next to a ``save_checkpoint`` is deferred into it.
+
+    The race is the same wherever the two calls sit side by side, so the
+    source is read as a whole rather than one worker at a time. The collection
+    job's own ``books.progress`` is coalesced on purpose and is not concerned.
+    """
+    import ast
+
+    import dreamjob
+
+    def call(node: ast.stmt) -> tuple[str, ast.Call] | None:
+        """The method name and call of a ``ctx.method(...)`` statement, else None."""
+        value = getattr(node, "value", None)
+        if isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute):
+            if ast.unparse(value.func.value) in ("ctx", "self.ctx"):
+                return value.func.attr, value
+        return None
+
+    apart = []
+    for path in Path(dreamjob.__file__).parent.rglob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            blocks = [getattr(node, name, None) for name in ("body", "orelse", "finalbody")]
+            pairs = [p for b in blocks if isinstance(b, list) for p in zip(b, b[1:], strict=False)]
+            for first, second in pairs:
+                a, b = call(first), call(second)
+                if not a or not b or {a[0], b[0]} != {"progress", "save_checkpoint"}:
+                    continue
+                if a[0] != "progress" or not any(k.arg == "defer" for k in a[1].keywords):
+                    apart.append(f"{path.name}:{first.lineno}")
+    assert apart == []

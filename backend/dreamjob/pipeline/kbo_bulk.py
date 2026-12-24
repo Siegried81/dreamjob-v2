@@ -33,7 +33,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
-from dreamjob.db.connection import new_id, query_one, to_json, upsert_row, utcnow
+from dreamjob.db.connection import check_identifiers, new_id, query_one, to_json, upsert_row, utcnow
 
 log = logging.getLogger(__name__)
 
@@ -350,6 +350,7 @@ def insert_seed_company(values: dict[str, Any]) -> str:
         k: (to_json(v) if isinstance(v, (dict, list)) else v) for k, v in values.items()
     }
     payload.setdefault("confidence", 0.6)
+    check_identifiers(payload)
     cols = ", ".join(payload)
     marks = ", ".join(f":{k}" for k in payload)
     with write_tx() as conn:

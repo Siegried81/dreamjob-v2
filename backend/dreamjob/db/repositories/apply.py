@@ -32,6 +32,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from dreamjob.db.connection import (
+    check_identifiers,
     execute,
     from_json,
     new_id,
@@ -831,6 +832,7 @@ def record_resolution(company_id: str, values: dict[str, Any]) -> None:
         "first_seen_at": now,
         "resolved_at": now,
     }
+    check_identifiers(payload)
     columns = ", ".join(payload)
     marks = ", ".join(f":{k}" for k in payload)
     updates = ", ".join(

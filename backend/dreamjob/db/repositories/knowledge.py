@@ -18,6 +18,7 @@ import re
 from typing import Any
 
 from dreamjob.db.connection import (
+    check_identifiers,
     from_json,
     new_id,
     query_all,
@@ -40,6 +41,7 @@ def columns(table: str) -> frozenset[str]:
     cached = _COLUMN_CACHE.get(table)
     if cached:
         return cached
+    check_identifiers((), table)
     cols = frozenset(r["name"] for r in query_all(f"PRAGMA table_info({table})"))
     if not cols:
         raise RuntimeError(f"Table {table!r} does not exist - run the migrations first")
@@ -67,6 +69,7 @@ def _insert(conn: Any, table: str, values: dict) -> str:
     values = dict(values)
     values.setdefault("id", new_id())
     payload = _encode(values)
+    check_identifiers(payload, table)
     cols = ", ".join(payload)
     marks = ", ".join(f":{k}" for k in payload)
     conn.execute(f"INSERT INTO {table} ({cols}) VALUES ({marks})", payload)
@@ -77,6 +80,7 @@ def _update(conn: Any, table: str, row_id: str, values: dict) -> None:
     if not values:
         return
     payload = _encode(values)
+    check_identifiers(payload, table)
     sets = ", ".join(f"{k}=:{k}" for k in payload)
     payload["__id"] = row_id
     conn.execute(f"UPDATE {table} SET {sets} WHERE id=:__id", payload)

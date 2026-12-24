@@ -226,11 +226,20 @@ class JobContext:
     _pending: dict[str, Any] = field(default_factory=dict, repr=False)
     _next_write: float = 0.0
 
-    def progress(self, done: int, total: int | None = None) -> None:
+    def progress(self, done: int, total: int | None = None, *, defer: bool = False) -> None:
+        """Publish the bar, coalescing numerator-only ticks.
+
+        ``defer`` keeps the values pending for the :meth:`save_checkpoint` the
+        caller is about to make, so the bar and the checkpoint land in one
+        transaction: written apart, a poll in between sees the new total next to
+        the previous checkpoint's report.
+        """
         with self._progress_lock:
             self._pending["progress_done"] = done
             if total is not None:
                 self._pending["progress_total"] = total
+            if defer:
+                return
             now = time.monotonic()
             # A new denominator changes what the bar means, so it goes now; a
             # new numerator can wait a quarter of a second.

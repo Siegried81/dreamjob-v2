@@ -633,7 +633,7 @@ def test_the_discovery_worker_translates_backup_methods(monkeypatch: pytest.Monk
         def save_checkpoint(self, **kwargs: Any) -> None:
             pass
 
-        def progress(self, done: int, total: int | None = None) -> None:
+        def progress(self, done: int, total: int | None = None, *, defer: bool = False) -> None:
             pass
 
     async def run() -> None:

@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from dreamjob.db.connection import query_all, query_one, utcnow, write_tx
+from dreamjob.db.connection import check_identifiers, query_all, query_one, utcnow, write_tx
 
 RESOLUTION_TABLE = "company_domain_resolution"
 CANDIDATE_TABLE = "company_domain_candidate"
@@ -144,6 +144,7 @@ def record_resolution(values: dict[str, Any]) -> None:
         "vacancy_count": int(values.get("vacancy_count") or 0),
         "resolved_at": utcnow(),
     }
+    check_identifiers(payload)
     columns = ", ".join(payload)
     marks = ", ".join(f":{k}" for k in payload)
     updates = ", ".join(f"{k}=excluded.{k}" for k in payload if k != "company_id")

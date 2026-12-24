@@ -37,6 +37,7 @@ from typing import Any
 
 from dreamjob.config import get_settings
 from dreamjob.db.connection import (
+    check_identifiers,
     execute,
     query_all,
     query_one,
@@ -236,6 +237,7 @@ def record_attempt(company_id: str, values: dict[str, Any]) -> None:
         "attempted_at": utcnow(),
         "retry_after": values.get("retry_after"),
     }
+    check_identifiers(payload)
     columns = ", ".join(payload)
     marks = ", ".join(f":{k}" for k in payload)
     updates = ", ".join(
@@ -301,6 +303,7 @@ def write_verdict(company_id: str, values: dict[str, Any]) -> bool:
         # First established wins; the replacement carries its own timestamps in
         # refreshed_at, which is what FR-343 freshness reads.
         payload["established_at"] = existing.get("established_at") or payload["established_at"]
+    check_identifiers(payload)
     columns = ", ".join(payload)
     marks = ", ".join(f":{k}" for k in payload)
     updates = ", ".join(f"{k}=excluded.{k}" for k in payload if k != "company_id")
@@ -335,6 +338,7 @@ def shared_correction(company_id: str) -> dict[str, Any] | None:
 
 
 def _upsert(table: str, payload: dict[str, Any], *, keys: tuple[str, ...]) -> None:
+    check_identifiers([*payload, *keys], table)
     columns = ", ".join(payload)
     marks = ", ".join(f":{k}" for k in payload)
     updates = ", ".join(f"{k}=excluded.{k}" for k in payload if k not in keys)

@@ -25,6 +25,7 @@ from __future__ import annotations
 from typing import Any
 
 from dreamjob.db.connection import (
+    check_identifiers,
     from_json,
     insert_row,
     new_id,
@@ -91,6 +92,7 @@ def finish_run(
     for column in _JSON_COLUMNS:
         source = report.get(column)
         values[column] = to_json(source) if source else None
+    check_identifiers(values)
     sets = ", ".join(f"{k} = :{k}" for k in values)
     values["__id"] = run_id
     with write_tx() as conn:

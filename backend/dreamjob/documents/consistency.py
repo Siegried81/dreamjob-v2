@@ -293,12 +293,34 @@ def matches_any(value: str, known: set[str], *, threshold: float = 0.88) -> str 
     return None
 
 
+#: A key, not something anyone wrote: a hex id (``uuid4().hex``, 32), a
+#: content hash (sha1 40, sha256 64) or a dashed uuid.  Read as text, an id
+#: ``...a480b1997c...`` lends the check the figures 480 and 1997, so an
+#: invented number passed whenever a random id happened to contain it.  Only
+#: these exact lengths: an IBAN such as ``BE68539007547034`` is all hex
+#: characters too, and a letter may quote it.
+_OPAQUE_ID_RE = re.compile(
+    r"(?=[0-9a-f-]*[a-f])(?=[0-9a-f-]*\d)"
+    r"(?:[0-9a-f]{32}|[0-9a-f]{40}|[0-9a-f]{64}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})",
+    re.IGNORECASE,
+)
+#: An ISO timestamp.  Its date can be quoted ("your posting of 1 December"),
+#: its time never is, and ``14:03:21`` would lend the figures 14, 3 and 21.
+_TIMESTAMP_RE = re.compile(
+    r"(\d{4}-\d{2}-\d{2})[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?"
+)
+
+
 def _flatten(value: Any, out: list[str]) -> None:
+    """Collect the text in a nested record: ids left out, timestamps cut to their date."""
     if value is None:
         return
     if isinstance(value, str):
-        if value.strip():
-            out.append(value)
+        text = value.strip()
+        if not text or _OPAQUE_ID_RE.fullmatch(text):
+            return
+        stamp = _TIMESTAMP_RE.fullmatch(text)
+        out.append(stamp.group(1) if stamp else value)
     elif isinstance(value, dict):
         for item in value.values():
             _flatten(item, out)

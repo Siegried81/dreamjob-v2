@@ -1295,8 +1295,8 @@ async def financial_worker(ctx: Any) -> None:
                 except Exception as exc:  # noqa: BLE001 - one company must not stop the job
                     log.exception("Financial analysis failed for %s", company_id)
                     ctx.record_error(f"{company_id}: {exc}")
+            ctx.progress(index + 1, len(company_ids), defer=True)
             ctx.save_checkpoint(done=index + 1)
-            ctx.progress(index + 1, len(company_ids))
 
 
 def register_financial_worker() -> None:

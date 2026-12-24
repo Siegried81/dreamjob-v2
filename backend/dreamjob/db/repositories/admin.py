@@ -21,6 +21,7 @@ from typing import Any
 
 from dreamjob.config import get_settings
 from dreamjob.db.connection import (
+    check_identifiers,
     from_json,
     insert_row,
     query_all,
@@ -90,6 +91,7 @@ def update_source(adapter_key: str, values: dict[str, Any]) -> int:
     if not payload:
         return 0
     payload["updated_at"] = utcnow()
+    check_identifiers(payload)
     sets = ", ".join(f"{k} = :{k}" for k in payload)
     payload["__key"] = adapter_key
     with write_tx() as conn:

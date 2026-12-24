@@ -362,3 +362,87 @@ on 30/11 the 754 MB database gave a 212 MB file in 34 s (zstd would have given
 (`DREAMJOB_DB_BACKUP_KEEP`), about 420 MB in all. `--extract` turns a copy back
 into a `.db`, which is what an external tool should open: the runtime guard
 cannot see DB Browser or the `sqlite3` CLI on the live file.
+
+## 2026-12-06: rows `.recover` left broken are found and repaired
+
+The third "corrupt database" was not a corrupt file: `quick_check` and
+`integrity_check` both said `ok` on a copy of the live file. 22 of 37,726
+vacancies held bytes that are not UTF-8, in up to 14 columns each (an id in
+`collected_at`, part of an HTTP header in `source_url`). They were made by the
+30/11 `.recover`, which glues cells from damaged pages into rows: the first
+`Could not decode to UTF-8` is at 19:39 that day. A knowledge-base query that
+met one of them failed whole and the vacancy being written was dropped, 2,146
+times in six days, while the scheduler's health check saw nothing.
+
+8 more vacancies were glued the same way but held valid UTF-8, so they read
+fine with wrong values. Their `collected_at` gives them away: the code always
+writes an ISO timestamp there, and these 30 rows (22 plus 8) don't even start
+with a date. The test only asks for a leading `YYYY-MM-DD`, so a date written
+another way is never taken for debris.
+
+- `db/text_check.py` scans every ordinary table with `text_factory=bytes` for
+  text that is not UTF-8, and `vacancy` for a `collected_at` that is not a
+  timestamp (about 1 s). The scheduler runs it after `quick_check`; the pass
+  still runs, because these rows break only the queries that read them, but
+  the count is logged at ERROR and returned in the pass summary.
+- `--repair` works on `vacancy` only. It deletes the broken rows nothing
+  points to, with their `provenance` rows (`entity_id` is no foreign key, so
+  they would be orphans), and keeps the ones an opportunity uses (`ON DELETE
+  SET NULL` would empty its offer), clearing only their unreadable cells: NULL
+  where the column allows it, else the text with U+FFFD for the bad bytes.
+  A glued `collected_at` becomes the creation date of the offer's first
+  opportunity that has a readable date, the latest it can have been collected. A cleared `dedup_key`
+  is computed again only when none of the fields it is built from was
+  cleared, the row is not glued, and no other vacancy holds it: a key built
+  without the URL, or from another record's title, would never match the
+  next collection's, so such a row keeps no key, is reported, and is left to
+  the fuzzy match. A glued row kept this way no longer shows in the scan, so
+  its rowid goes to the log to be checked by hand: its readable cells may
+  belong to another offer. Rows whose own id is unreadable, referenced glued rows
+  whose text reads, and glued rows no opportunity can date are reported, not
+  changed. Each row is checked again inside the write. Deleted rows take
+  their `provenance` and `embedding` rows with them (no foreign key there),
+  and their ids go to the log. After a repair that changed a row, the
+  `vacancy_fts` index is compared with `vacancy` (`integrity-check` with a
+  rank of 1; without it FTS5 checks the index against itself only) and
+  rebuilt if they differ: its triggers remove the tokens of a row's current
+  text, and a glued row may have been indexed from other text. On the
+  repaired database the check passed and no rebuild was needed. Other
+  tables hold the person's data or
+  cascade into it, so they are reported for a person to decide. The
+  `lost_and_found*` tables `.recover` fills are not scanned: the app never
+  reads them, and they are debris by definition.
+- After any `.recover`, run `python -m dreamjob.db.text_check` before
+  trusting the result.
+
+## 2026-12-06: table and column names are checked before they become SQL
+
+Values were already bound, but the generic write helpers in `db/connection.py`
+(five), 21 sites in 13 repository modules, `pipeline/kbo_bulk.py` and
+`owned_or_404` paste a dict's keys or a table argument into the statement. No
+caller passes a name from a request today: sort orders go through whitelists
+and Pydantic dumps only declared fields. The risk was the shape, not a live
+path: on a scratch database, `update_row("account", "a", {"is_admin=1 --":
+"x"})` commented the `WHERE` out and set `is_admin` on every row.
+`check_identifiers()` now refuses any table or column name that is not
+letters, digits and underscores (not starting with a digit) with a
+`ValueError`, before the statement is built; the same call leaves both rows at
+`is_admin = 0`. A new column with any other character in its name would have
+to be quoted rather than let through.
+
+## 2026-12-06: ids and timestamps are not text for the consistency check
+
+`documents/consistency.py` read whole rows as the material a document may
+quote, ids and timestamps included. A uuid4 id holding `480`, or a `created_at`
+at `14:03:21`, made 480, 14, 3 and 21 count as figures the opening states, so a
+number the model invented passed the CR-405 check whenever a random id or the
+clock happened to contain it. `test_invented_figures_in_the_email_block_dispatch`
+failed now and then for that reason. Hex ids of exactly 32, 40 or 64 characters
+(`uuid4().hex`, sha1, sha256) and dashed uuids are now left out
+of the profile corpus, the opening's figures and the provenance index, and an
+ISO timestamp keeps only its date, which a letter may quote ("your posting of 1
+December"). Plain dates and numbers stay in, and so does a reference such as
+the IBAN `BE68539007547034`, all hex characters but not an id length. The check is stricter: a figure
+that only an id or a clock time vouched for is now reported, and a package
+carrying one fails the check, so it can't be approved until the figure is
+edited out.

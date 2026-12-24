@@ -26,6 +26,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "backend"))
 
 from dreamjob.db import runtime_guard  # noqa: E402
+from dreamjob.db.connection import read_only_uri  # noqa: E402
 from dreamjob.db.driver import sqlite3  # noqa: E402
 
 #: Tables worth counting, with what a row in each one actually means.  Keeping
@@ -65,7 +66,7 @@ def open_read_only(db_path: Path) -> sqlite3.Connection:
     # Refused while the Docker container (or Windows, seen from it) holds the
     # file: a connection from the other side corrupts it (db/runtime_guard.py).
     runtime_guard.hold(db_path)
-    conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
+    conn = sqlite3.connect(read_only_uri(db_path.resolve()), uri=True)
     conn.row_factory = sqlite3.Row
     return conn
 

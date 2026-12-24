@@ -367,7 +367,7 @@ async def refresh_profile(
             campaign_id=options.campaign_id,
             job_seeker_id=seeker.id,
         )
-        ctx.progress(outcome.pages_crawled, options.max_pages)
+        ctx.progress(outcome.pages_crawled, options.max_pages, defer=True)
         ctx.save_checkpoint(stage="profile", **outcome.as_dict())
         await ctx.checkpoint_barrier()
 

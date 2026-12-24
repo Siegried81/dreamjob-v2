@@ -32,6 +32,7 @@ import logging
 from typing import Any
 
 from dreamjob.db.connection import (
+    check_identifiers,
     execute,
     from_json,
     insert_row,
@@ -404,6 +405,7 @@ def set_contact_email(
         values["confidence"] = round(float(confidence), 3)
     payload = dict(values)
     payload["__id"] = contact_id
+    check_identifiers(values)
     sets = ", ".join(f"{k}=:{k}" for k in values)
     sql = (
         f"UPDATE contact SET {sets} WHERE id=:__id"

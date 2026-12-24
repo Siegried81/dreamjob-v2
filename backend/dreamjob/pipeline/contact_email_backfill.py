@@ -560,18 +560,21 @@ async def contact_email_backfill_worker(ctx: JobContext):
         options["backup"] = bool(options.pop("backup_methods"))
 
     def on_progress(payload: dict[str, Any]) -> None:
+        report = payload.get("report")
         total = payload.get("total")
         if total:
-            ctx.progress(int(payload.get("done") or 0), int(total))
-        if payload.get("report"):
-            ctx.save_checkpoint(report=payload["report"])
+            # With a report to save, the bar rides in the same write, so a poll
+            # never sees the new total beside the previous report.
+            ctx.progress(int(payload.get("done") or 0), int(total), defer=bool(report))
+        if report:
+            ctx.save_checkpoint(report=report)
 
     report = await backfill_missing_emails(
         ctx.job_seeker_id or "", limit=limit, on_progress=on_progress, **options
     )
     payload = report.as_dict()
+    ctx.progress(1, 1, defer=True)
     ctx.save_checkpoint(report=payload)
-    ctx.progress(1, 1)
     yield payload
 
 

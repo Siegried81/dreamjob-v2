@@ -290,7 +290,7 @@ def latest_for_seeker(job_seeker_id: str) -> dict | None:
 
 
 def _stage(ctx: JobContext, done: int, label: str) -> None:
-    ctx.progress(done, TOTAL_STEPS)
+    ctx.progress(done, TOTAL_STEPS, defer=True)
     ctx.save_checkpoint(stage=label, stage_index=done)
 
 

@@ -1178,7 +1178,7 @@ def test_gate_financial_worker_steps_over_an_agency(tagged, world, monkeypatch):
         campaign_id=world["campaign_id"],
         job_seeker_id=world["seeker_id"],
         save_checkpoint=lambda **kw: checkpoint.update(kw),
-        progress=lambda *_a: None,
+        progress=lambda *_a, **k: None,
         checkpoint_barrier=_barrier,
         record_error=lambda *_a: None,
     )

@@ -189,7 +189,8 @@ async def run_enrichment(
             max_queries=payload.max_queries,
             max_pages=payload.max_pages,
         )
-        ctx.progress(report.pages_fetched, report.urls_considered or payload.max_pages)
+        # One write, so a poll never sees the final bar beside no report.
+        ctx.progress(report.pages_fetched, report.urls_considered or payload.max_pages, defer=True)
         ctx.save_checkpoint(report=report.to_dict())
 
     await runner.start(job_id, worker)
