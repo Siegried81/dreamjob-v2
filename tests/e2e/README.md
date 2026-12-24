@@ -5,7 +5,7 @@ These tests drive the **running** application with a real browser: Playwright
 `:8000`. Nothing is mocked, nothing is faked, and the database they touch is
 the development one.
 
-They exist to answer the questions the 528 backend tests cannot: does the
+They exist to answer the questions the backend tests cannot: does the
 lazy-loaded screen actually paint, does the session cookie survive a reload,
 does the console stay clean while a job seeker walks through the pipeline,
 and does the app *log* what NFR-701 says it must while doing it.

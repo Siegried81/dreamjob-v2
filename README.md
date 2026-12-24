@@ -16,7 +16,7 @@ Specification v0.3.
 Dream Job started as [stepvda/dreamjob](https://github.com/stepvda/dreamjob).
 This repository is my own continuation, started from one snapshot (commit
 `422d760`, 2026-10-06), so its history begins there. The snapshot carried 2,193
-of the 2,664 tests the CI command runs today.
+of the 2,672 tests the CI command runs today.
 
 ## What I built here
 
@@ -28,7 +28,7 @@ mail backend, a read-only Microsoft 365 inbox, WebAuthn passkeys, job-alert
 ingestion, distance search with a map, the French register adapter, a
 search-provider form, the Qdrant and API side of the semantic index, vacancy
 de-duplication and the stale-vacancy purge, and the employer-kind gates on the
-research passes. The last audit added test network isolation, the wired
+research passes. The latest round added test network isolation, the wired
 employer-kind helpers with a before and after measurement and its eval script,
 Google Calendar OAuth, safe XML parsing, and a fix that keeps privacy-routed
 LLM calls off the cloud fallback.
@@ -101,11 +101,11 @@ unit tests refuse every host but loopback. A Playwright e2e harness lives under
 
 ## Key numbers
 
-2,640 of 2,664 tests pass offline, 24 skipped, none failing (15 need the
+2,648 of 2,672 tests pass offline, 24 skipped, none failing (15 need the
 gitignored personal export and CV, 9 skip until `frontend/dist` is built).
-The run takes 9 to 15 minutes, depending on the machine. 251 Python modules (130,483 lines), 147 JS
-modules (45,057 lines), 161 test files (73,936 lines), 23 routers and 364 API
-paths, 101 tables, 158 indexes, 46 migrations, 36 source adapters (30 enabled),
+The run takes 9 to 15 minutes, depending on the machine. 251 Python modules (130,519 lines), 147 JS
+modules (45,058 lines), 161 test files (74,072 lines), 23 routers and 364 API
+paths, 101 tables, 158 indexes, 47 migrations, 36 source adapters (30 enabled),
 24 versioned prompt templates, 21 help screens and 142 glossary terms. 156 of 157
 specification requirements are cited in the source (103/104 Must, 44/44 Should,
 9/9 Could); the one missing is the DPIA itself.
