@@ -214,6 +214,11 @@ _EMPTY = (None, "", [], {})
 VACANCY_COMPANY_CONFIDENCE = 0.5
 
 
+#: ``WriteOutcome.matched_on`` of an alert that repeats a posting already past
+#: the freshness cutoff.
+MATCHED_ON_URL = "source_url"
+
+
 class KnowledgeBaseWriter:
     """Writes normalised records into the shared knowledge base.
 
@@ -455,6 +460,21 @@ class KnowledgeBaseWriter:
             )
             existing, score = dedup.best_vacancy_match(data, candidates)
             matched_on = f"fuzzy:{score:.2f}" if existing else None
+            if (existing is None and data.get("source_url")
+                    and str(data.get("source_adapter") or "").startswith("alert.")):
+                # An alert repeats a posting weeks later under the new e-mail's
+                # date, past the freshness cutoff above. Alerts only: an ATS can
+                # list different jobs under one URL.
+                candidates = repo.vacancy_candidates(
+                    data.get("company_id"), data.get("company_name_raw"), None,
+                    source_url=data["source_url"],
+                )
+                # Equal fields first: two unknown places score too low to match.
+                place = _title_and_place(data)
+                existing = next((r for r in candidates if _title_and_place(r) == place), None)
+                if existing is None:
+                    existing, _ = dedup.best_vacancy_match(data, candidates)
+                matched_on = MATCHED_ON_URL if existing else None
 
         now = utcnow()
         if existing:
@@ -717,6 +737,10 @@ def resolve_company(data: dict) -> tuple[dict | None, str | None]:
             if match:
                 return match, f"fuzzy_name:{score:.2f}"
     return None, None
+
+
+def _title_and_place(row: dict) -> tuple[str, str]:
+    return dedup.normalise_title(row.get("title")), dedup.normalise_location(row.get("location"))
 
 
 def _merge(existing: dict, incoming: dict) -> dict:

@@ -446,3 +446,22 @@ the IBAN `BE68539007547034`, all hex characters but not an id length. The check 
 that only an id or a clock time vouched for is now reported, and a package
 carrying one fails the check, so it can't be approved until the figure is
 edited out.
+
+## 2026-12-24: a repeated job alert is the same vacancy at any age
+
+An alert has no posting date, so `posted_at` is the e-mail's date and the week
+in `dedup_key` changes with each repeat. The fuzzy comparison behind it only
+read rows collected in the last 7 days (the freshness policy). On the installed
+database, 250 of the 251 repeats it would have matched came back after that, 21
+days in the median, and each became a new vacancy and a new opportunity. For
+`alert.*` sources the writer now also compares with the rows stored under the
+same URL at any age; title and location still have to match. ATS sources keep
+the old rule, because some list different jobs under one URL.
+
+A late repeat is still offered to the live campaigns, so one started since the
+first alert gets it. It no longer counts in `new_vacancies`.
+
+Migration 161 folds the repeats already stored. On a copy of the 24/12 database
+it removes 247 vacancies and 247 opportunities, none of which anyone had acted
+on. When a campaign holds several copies, the one acted on keeps the link. The
+deleted rows exist only in a backup made before it ran.

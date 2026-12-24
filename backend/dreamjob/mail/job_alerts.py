@@ -671,14 +671,19 @@ def ingest_account(account: dict, *, backend: Any = None) -> dict[str, Any]:
             continue
         report["postings"] += len(postings)
         writer = knowledge_base.KnowledgeBaseWriter(adapter_key=source.key)
-        created = [
-            o.entity_id for o in writer.write_many(to_records(postings, source, _received_at(message)))
-            if o.entity_type == "vacancy" and o.created
-        ]
-        for row in (kb_repo.get_vacancy(vid) for vid in created):
+        # A late repeat is offered too: a campaign started since the first alert
+        # does not have the posting yet. One that has it is only refreshed.
+        fed = {
+            o.entity_id: o.created
+            for o in writer.write_many(to_records(postings, source, _received_at(message)))
+            if o.entity_type == "vacancy"
+            and (o.created or o.matched_on == knowledge_base.MATCHED_ON_URL)
+        }
+        for vacancy_id, is_new in fed.items():
+            row = kb_repo.get_vacancy(vacancy_id)
             if not row:
                 continue
-            report["new_vacancies"] += 1
+            report["new_vacancies"] += is_new
             company = {"company_id": row.get("company_id"),
                        "company_name": row.get("company_name_raw")}
             for campaign_id in campaigns:

@@ -324,9 +324,13 @@ def vacancy_by_dedup_key(dedup_key: str) -> dict | None:
 
 
 def vacancy_candidates(
-    company_id: str | None, company_name_raw: str | None, since: str | None, limit: int = 50
+    company_id: str | None, company_name_raw: str | None, since: str | None, limit: int = 50,
+    source_url: str | None = None,
 ) -> list[dict]:
-    """Recent vacancies of the same employer, for the fuzzy comparison (FR-184)."""
+    """Recent vacancies of the same employer, for the fuzzy comparison (FR-184).
+
+    ``source_url`` keeps only the rows stored under that posting address.
+    """
     where = []
     params: list[Any] = []
     if company_id:
@@ -340,6 +344,9 @@ def vacancy_candidates(
     if since:
         where.append("collected_at >= ?")
         params.append(since)
+    if source_url:
+        where.append("source_url = ?")
+        params.append(source_url)
     params.append(limit)
     return query_all(
         f"SELECT * FROM vacancy WHERE {' AND '.join(where)} ORDER BY collected_at DESC LIMIT ?",
