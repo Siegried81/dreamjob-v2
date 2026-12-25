@@ -64,7 +64,7 @@ DEFAULT_MAX_OPPORTUNITIES = 25_000
 _FUNCTION_FAMILY_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("data & analytics", re.compile(
         r"\b(data (engineer(ing)?|scien(ce|tist)|analyst|architect|platform|governance)|analytics|"
-        r"machine learning|ml engineer|mlops|business intelligence|bi developer)\b", re.I)),
+        r"machine learning|ml engineer|mlops|business intelligence|bi (developer|engineer))\b", re.I)),
     ("software engineering", re.compile(
         r"\b(software|backend|back-end|frontend|front-end|full[- ]?stack|developer|"
         r"programmer|engineer(ing)? manager|architect|sre|devops|platform engineer)\b", re.I)),

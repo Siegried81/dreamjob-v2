@@ -540,3 +540,16 @@ sources count as failed. A reply without the expected list is still a failure.
 Workday gives its total on the first page only. Read outside a campaign (new
 adverts, watchlist), a board stopped at 40 postings; it is now read to its end
 or to the caller's limit, 200 for new adverts.
+
+## 2026-12-25: the role filter needs the word that names the job
+
+The filter dropped words under three letters, so the target "AI engineer" was
+compared as "engineer" and any engineer passed. It also looked for "ai" inside
+longer words of the advert's body ("daily"). It now keeps "ai", "ml" and "bi",
+compares words of up to three letters whole, and no longer accepts a title on a
+generic noun alone ("engineer", "manager"). "Artificial intelligence", "GenAI",
+"IA", "NLP" and "LLM" count as AI, "machine learning" and "deep learning" as ML, and "BI engineer" as data & analytics.
+
+On the 2,619 Belgian vacancies stored on 25/12, for a search aimed at AI titles,
+1,112 pass instead of 1,585. A stored list changes when its campaign is
+synthesised again or cleaned up.

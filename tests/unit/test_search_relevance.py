@@ -418,3 +418,71 @@ def test_a_french_compound_town_is_not_the_belgian_one_it_starts_with(
     from dreamjob.adapters.vacancy_source import country_from_location
 
     assert country_from_location(location) == expected
+
+
+@pytest.mark.parametrize(
+    ("title", "body", "kept"),
+    [
+        ("AI Engineer", None, True),
+        ("Senior ML Engineer", None, True),
+        ("Data Analyst", None, True),
+        ("Artificial Intelligence Engineer", None, True),
+        ("Ingénieur IA", None, True),
+        ("GenAI Developer", None, True),
+        ("Gen-AI Engineer", None, True),
+        ("NLP Engineer", None, True),
+        ("Machine-Learning Engineer", None, True),
+        ("Deep Learning Engineer", None, True),
+        ("A.I. Engineer", None, True),
+        ("Researcher", "Join our data scientists.", True),
+        ("Founding Engineer", "You bring AI and data to our product.", True),
+        ("Electrical Engineer", None, False),
+        ("Project Engineer", None, False),
+        ("IT Engineer", None, False),
+        ("Chauffeur", "J'ai besoin de vos data.", False),
+        ("Chauffeur CE", "Daily deliveries. We protect your personal data.", False),
+    ],
+)
+def test_a_short_word_of_the_target_title_is_what_tells_the_role_apart(
+    title: str, body: str | None, kept: bool
+) -> None:
+    """ "AI engineer" asks for AI: "engineer" alone, or "ai" inside "daily", is no match."""
+    d = _directives(titles=["AI engineer", "AI/ML engineer", "Data Scientist genai"],
+                    families=[], must=[])
+    assert (role_relevance(d, title, None, body) is None) is kept
+
+
+def test_a_target_made_of_generic_words_still_matches():
+    d = _directives(titles=["Engineering Manager"], families=[], must=[])
+    assert role_relevance(d, "Engineering Manager Benelux", None) is None
+    assert role_relevance(d, "Manager", None) is None
+
+
+def test_a_french_target_is_not_matched_on_its_generic_noun():
+    d = _directives(titles=["Ingénieur IA"], families=[], must=[])
+    assert role_relevance(d, "Ingénieur en intelligence artificielle", None) is None
+    assert role_relevance(d, "Ingénieur électrique", None) == "role_out_of_scope"
+
+
+def test_short_wanted_terms_are_matched_as_whole_words():
+    skill = _directives(titles=["AI engineer"], families=[], must=["AI"])
+    assert role_relevance(skill, "Chauffeur", None, "Daily deliveries") == "role_out_of_scope"
+    assert role_relevance(skill, "Chauffeur", None, "J'ai 5 ans de route") == "role_out_of_scope"
+    assert role_relevance(skill, "Chauffeur", None, "Une équipe IA") is None
+    llm = _directives(titles=["AI engineer"], families=[], must=["LLM"])
+    assert role_relevance(llm, "Founder", None, "We build LLMs") is None
+    title = _directives(titles=["ML engineer"], families=[], must=[])
+    assert role_relevance(title, "HTML Engineer", None) == "role_out_of_scope"
+    bare = _directives(titles=["AI"], families=[], must=[])
+    assert role_relevance(bare, "Aide soignant", None) == "role_out_of_scope"
+
+
+def test_a_target_is_found_inside_a_dutch_compound_title():
+    d = _directives(titles=["Ontwikkelaar"], families=[], must=[])
+    assert role_relevance(d, "Softwareontwikkelaar", None) is None
+
+
+def test_a_bi_engineer_works_in_data():
+    from dreamjob.pipeline.opportunities import infer_function_family
+
+    assert infer_function_family("Senior BI Engineer") == "data & analytics"
