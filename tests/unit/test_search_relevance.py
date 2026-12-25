@@ -144,6 +144,42 @@ def test_a_matching_function_family_is_in_scope_even_with_an_odd_title():
     assert role_relevance(d, "Member of Technical Staff", "Software Engineering") is None
 
 
+@pytest.mark.parametrize(
+    ("skill", "body", "kept"),
+    [
+        ("SQL", "Maintain PostgreSQL databases.", True),
+        ("SQL", "MySQL and PHP", True),
+        ("SQL", "A sqlish dialect", False),
+        ("PostgreSQL", "SQL Server", False),
+        ("PostgreSQL", "MySQL and PHP", False),
+        ("Machine learning", "You ship ML models.", True),
+        ("NLP", "AI products", True),
+        ("NLP", "J'ai un poste", False),
+        ("AI", "Si je n'ai pas de permis", False),
+        ("AI", "Je t\u2019ai vu, j'y ai cru", False),
+        ("AI", "Vous suivez l'AI Act", True),
+    ],
+)
+def test_a_skill_is_matched_under_its_other_names(skill: str, body: str, kept: bool):
+    d = _directives(titles=[], must=[skill])
+    assert (role_relevance(d, "Administrator", None, body) is None) is kept
+
+
+@pytest.mark.parametrize("subject", ["Machine Learning", "Artificial Intelligence"])
+def test_a_subject_of_two_words_in_the_body_is_enough(subject: str):
+    """Its alias is one keyword, and one keyword in a body is an incidental word."""
+    d = _directives(titles=[f"{subject} Engineer"])
+    assert role_relevance(d, "Researcher", None, f"We build {subject.lower()} models.") is None
+    assert role_relevance(d, "Researcher", None, "We like AI and ML.") == "role_out_of_scope"
+
+
+@pytest.mark.parametrize("title", ["BI Engineers", "BI Engineering Lead", "BI Developers"])
+def test_a_bi_title_is_data_and_analytics(title: str):
+    from dreamjob.pipeline.opportunities import infer_function_family
+
+    assert infer_function_family(title) == "data & analytics"
+
+
 def test_a_must_have_skill_in_the_posting_is_in_scope():
     """An oddly titled role is still caught by the subjects it names."""
     d = _directives(must=["Python"])
@@ -421,6 +457,24 @@ def test_a_french_compound_town_is_not_the_belgian_one_it_starts_with(
 
 
 @pytest.mark.parametrize(
+    ("location", "expected"),
+    [("France, Belgium", "FR"), ("Bruxelles, Belgique", "BE"), ("Gent", "BE"), (None, "FR"),
+     ("Berlin, Amsterdam", "FR"), ("Gent, Antwerpen", "BE"), ("Paris, Belgium", "BE"),
+     ("Belfast, Northern Ireland, United Kingdom", "GB"), ("Belfast, Northern Ireland", "GB"),
+     ("Dublin, Ireland", "IE"), ("Atlanta, Georgia, US", "US"), ("join us", "FR"),
+     ("Remote (US/EU)", "FR"), ("Remote (US or anywhere)", "FR")],
+)
+def test_a_hiring_area_of_several_countries_is_not_one_of_them(
+    location: str | None, expected: str
+) -> None:
+    """The employer's country stands, as when the advert says nothing."""
+    from dreamjob.pipeline.opportunities import normalise_vacancy
+
+    assert normalise_vacancy({"title": "x", "location": location}, {"country": "FR"})[
+        "country"] == expected
+
+
+@pytest.mark.parametrize(
     ("title", "body", "kept"),
     [
         ("AI Engineer", None, True),
@@ -456,6 +510,27 @@ def test_a_target_made_of_generic_words_still_matches():
     d = _directives(titles=["Engineering Manager"], families=[], must=[])
     assert role_relevance(d, "Engineering Manager Benelux", None) is None
     assert role_relevance(d, "Manager", None) is None
+
+
+@pytest.mark.parametrize(
+    ("target", "title", "kept"),
+    [
+        ("HR Manager", "Sales Manager", False),
+        ("HR Manager", "Manager HR (m/f/x)", True),
+        ("HR Manager", "HR Business Partner", True),
+        ("HR Lead", "Senior HR Advisor", True),
+        ("IT Engineer", "Electrical Engineer", False),
+        ("IT Engineer", "IT Systems Engineer", True),
+        ("C# Developer", "PHP Developer", False),
+        ("C# Developer", "Senior C# .NET Developer", True),
+        ("R&D Engineer", "Sales Engineer", False),
+        ("Director of Engineering", "Engineering Director", True),
+        ("Manager (m/f/x)", "Sales Manager", True),
+    ],
+)
+def test_a_target_told_apart_by_a_word_of_one_or_two_letters(target, title, kept):
+    d = _directives(titles=[target], families=[], must=[])
+    assert (role_relevance(d, title, None) is None) is kept
 
 
 def test_a_french_target_is_not_matched_on_its_generic_noun():

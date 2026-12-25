@@ -32,7 +32,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from dreamjob.adapters.vacancy_source import country_from_location
+from dreamjob.adapters.vacancy_source import sole_country
 from dreamjob.db.connection import from_json, query_all
 from dreamjob.db.repositories import campaigns as campaign_repo
 from dreamjob.db.repositories import opportunities as repo
@@ -64,7 +64,7 @@ DEFAULT_MAX_OPPORTUNITIES = 25_000
 _FUNCTION_FAMILY_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("data & analytics", re.compile(
         r"\b(data (engineer(ing)?|scien(ce|tist)|analyst|architect|platform|governance)|analytics|"
-        r"machine learning|ml engineer|mlops|business intelligence|bi (developer|engineer))\b", re.I)),
+        r"machine learning|ml engineer|mlops|business intelligence|bi (developers?|engineer(s|ing)?))\b", re.I)),
     ("software engineering", re.compile(
         r"\b(software|backend|back-end|frontend|front-end|full[- ]?stack|developer|"
         r"programmer|engineer(ing)? manager|architect|sre|devops|platform engineer)\b", re.I)),
@@ -330,7 +330,7 @@ def normalise_vacancy(
         # at a firm that mostly hires in Belgium is not a Belgian one.
         "country": (
             vacancy.get("country")
-            or country_from_location(vacancy.get("location"))
+            or sole_country(vacancy.get("location"))
             or (company or {}).get("country")
             or None
         ),

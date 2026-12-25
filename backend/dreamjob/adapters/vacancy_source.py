@@ -519,6 +519,22 @@ _CITY_COUNTRY = {
 _FRENCH_COMPOUND = r"(?!-(?:croix|en|sur|les|lès)\b)"
 
 
+def _countries_named(text: str) -> list[str]:
+    """Every country ``text`` names, or those of its towns when it names none."""
+    lowered = text.lower().replace("northern ireland", "united kingdom")
+    codes = [code for name, code in _COUNTRY_CODES.items()
+             if re.search(rf"\b{re.escape(name)}\b", lowered)]
+    # In capitals only: "us" is also a word.  "US/EU" is open to both.
+    if re.search(r"\bUS\b", text) and not re.search(
+        r"\b(eu|europe|anywhere|worldwide)\b", lowered
+    ):
+        codes.append("US")
+    return codes or [
+        code for city, code in _CITY_COUNTRY.items()
+        if re.search(rf"\b{re.escape(city)}\b{_FRENCH_COMPOUND}", lowered)
+    ]
+
+
 def country_from_location(*signals: Any) -> str | None:
     """Best-effort ISO-3166 alpha-2 for a free-text location."""
     for signal in signals:
@@ -530,14 +546,16 @@ def country_from_location(*signals: Any) -> str | None:
             continue
         if len(text) == 2 and text.isalpha():
             return _COUNTRY_CODES.get(text.lower(), text.upper())
-        lowered = text.lower()
-        for name, code in _COUNTRY_CODES.items():
-            if re.search(rf"\b{re.escape(name)}\b", lowered):
-                return code
-        for city, code in _CITY_COUNTRY.items():
-            if re.search(rf"\b{re.escape(city)}\b{_FRENCH_COMPOUND}", lowered):
-                return code
+        if codes := _countries_named(text):
+            return codes[0]
     return None
+
+
+def sole_country(location: str | None) -> str | None:
+    """The country of a location that names only one: "France, Belgium" is a
+    hiring area, not the place of the job."""
+    several = len(set(_countries_named(str(location or "")))) > 1
+    return None if several else country_from_location(location)
 
 
 _EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]{2,}")
