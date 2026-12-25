@@ -1124,7 +1124,6 @@ def allowed_source_types(directive_set: DirectiveSetLike) -> set[str]:
 # ---------------------------------------------------------------------------
 
 
-_ROLE_WORD_RE = re.compile(r"[a-z0-9+#.]{3,}")
 _ROLE_STOPWORDS = frozenset(
     {
         "and", "the", "with", "for", "from", "into", "our", "you", "your", "are", "will",
@@ -1133,10 +1132,6 @@ _ROLE_STOPWORDS = frozenset(
         "van", "met", "voor", "les", "des", "pour", "dans", "nous", "vous", "und", "der",
     }
 )
-
-
-def _role_tokens(text: str) -> set[str]:
-    return {w for w in _ROLE_WORD_RE.findall(text.lower()) if w not in _ROLE_STOPWORDS}
 
 
 #: Level and scope qualifiers.  A vacancy title ("Software Architect") that
@@ -1159,27 +1154,60 @@ _TITLE_GENERIC_WORDS = frozenset(
         "engineer", "engineering", "developer", "development", "architect",
         "manager", "management", "director", "officer", "specialist", "analyst",
         "consultant", "coordinator", "assistant", "advisor",
+        "ingénieur", "ingénieure", "ingenieur", "développeur", "développeuse",
+        "ontwikkelaar", "analyste", "analist", "adviseur", "responsable",
     }
 )
 
 #: Two-letter terms that a title really can be reduced to.
 _SHORT_DOMAIN_WORDS = frozenset({"ai", "ml", "bi", "ux", "qa"})
-_KEYWORD_WORD_RE = re.compile(r"[a-z0-9+#.]{2,}")
+_KEYWORD_WORD_RE = re.compile(r"[\w+#.]{2,}")
+#: Other ways a title names those terms, the French and Dutch ones included.
+_DOMAIN_ALIASES = (
+    (re.compile(
+        r"\b(gen[\s-]?ai|artificial[\s-]+intelligence|intelligence[\s-]+artificielle|"
+        r"artifici[ëe]le[\s-]+intelligentie|a\.i|ia|nlp|llms?)\b"), "ai"),
+    (re.compile(r"\b(machine|deep)[\s-]+learning\b"), "ml"),
+)
+_FRENCH_I_HAVE_RE = re.compile(r"\bj['\u2019]ai\b")
+
+
+def _with_aliases(text: str) -> str:
+    """Lower-cased ``text`` with each short domain term under one name."""
+    text = _FRENCH_I_HAVE_RE.sub(" ", text.lower())
+    for pattern, term in _DOMAIN_ALIASES:
+        text = pattern.sub(term, text)
+    return text
 
 
 def _scope_tokens(text: str) -> set[str]:
     """The words that identify the role, with its level qualifiers removed."""
-    return _role_tokens(text) - _SCOPE_LEVEL_WORDS
+    return _keyword_tokens(text) - _SCOPE_LEVEL_WORDS
 
 
 def _keyword_tokens(text: str) -> set[str]:
     """Words a title keyword may be matched on, short domain terms included."""
     return {
         word
-        for word in _KEYWORD_WORD_RE.findall(text.lower())
+        for word in (found.rstrip(".") for found in _KEYWORD_WORD_RE.findall(_with_aliases(text)))
         if word not in _ROLE_STOPWORDS
         and (len(word) >= 3 or word in _SHORT_DOMAIN_WORDS)
     }
+
+
+def _mentions(term: str, text: str) -> bool:
+    """Is ``term``, or its plural, in ``text`` as written or under its usual name?
+
+    A longer word may sit inside a compound ("Softwareontwikkelaar"), but one of
+    up to three letters at either end must be whole: "ai" is not in "aide", nor
+    "ML engineer" in "HTML engineer".
+    """
+    term, text = term.lower(), text.lower()
+    words = term.split() or [term]
+    left = r"(?<!\w)" if len(words[0]) <= 3 else ""
+    right = r"s?(?!\w)" if len(words[-1]) <= 3 else ""
+    wanted = re.compile(left + re.escape(term) + right)
+    return any(wanted.search(t) for t in (_FRENCH_I_HAVE_RE.sub(" ", text), _with_aliases(text)))
 
 
 def _target_keywords(titles: Sequence[str]) -> list[str]:
@@ -1241,19 +1269,24 @@ def role_relevance(
 
     # A target title (or an accepted synonym) appears verbatim.
     for wanted in titles:
-        if wanted.lower() in title_l:
+        if _mentions(wanted, title_l):
             return None
     # ...or enough of its words appear in the title...
     for wanted in titles:
         wanted_tokens = _scope_tokens(wanted)
         if not wanted_tokens:
             continue
-        if len(wanted_tokens & title_tokens) / len(wanted_tokens) >= 0.5:
-            return None
+        # A generic noun alone is no match: "Electrical Engineer" is not half
+        # of "AI Engineer".  A target made only of such nouns has nothing else.
+        shared = wanted_tokens & title_tokens
+        if not shared or not (
+            shared - _TITLE_GENERIC_WORDS or wanted_tokens <= _TITLE_GENERIC_WORDS
+        ):
+            continue
         # ...or every word the vacancy's own title says is one the target
         # names, which is how the short form of a descriptive target keeps
         # matching instead of being scored below the threshold.
-        if title_tokens and title_tokens <= wanted_tokens:
+        if len(shared) / len(wanted_tokens) >= 0.5 or title_tokens <= wanted_tokens:
             return None
     # ...or the function family matches.
     for family in families:
@@ -1263,8 +1296,7 @@ def role_relevance(
     # ...or the posting names a must-have subject, which is how an oddly titled
     # role ("Founding Engineer", "Member of Technical Staff") is still caught.
     for skill in skills:
-        needle = skill.lower()
-        if needle and needle in body:
+        if _mentions(skill, body):
             return None
     # ...or - when the set carries no families or no subjects to match on - the
     # vacancy carries the target titles' own distinctive words.  Deliberately
@@ -1275,7 +1307,9 @@ def role_relevance(
         if keywords:
             if any(keyword in _keyword_tokens(title_l) for keyword in keywords):
                 return None
-            if len([keyword for keyword in keywords if keyword in body]) >= 2:
+            words = _keyword_tokens(body)
+            words |= {word[:-1] for word in words if len(word) > 4 and word.endswith("s")}
+            if len(words.intersection(keywords)) >= 2:
                 return None
 
     return "role_out_of_scope"
