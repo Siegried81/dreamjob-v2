@@ -356,6 +356,23 @@ def companies_with_ats_board(vendor: str | None = None, limit: int = 200) -> lis
     return query_all(sql, tuple(params))
 
 
+def adverts_by_company(countries: list[str]) -> dict[str, int]:
+    """Stored adverts per company in ``countries``: who already hires there (FR-164).
+
+    Better evidence than ``company.country``, which most boards lack and which
+    names the head office rather than where the jobs are.
+    """
+    if not countries:
+        return {}
+    marks = ", ".join("?" for _ in countries)
+    rows = query_all(
+        "SELECT company_id, COUNT(*) AS adverts FROM vacancy "
+        f"WHERE company_id IS NOT NULL AND country IN ({marks}) GROUP BY company_id",
+        tuple(c.upper() for c in countries),
+    )
+    return {str(r["company_id"]): int(r["adverts"]) for r in rows}
+
+
 def do_not_disclose_paths(job_seeker_id: str) -> set[str]:
     """FR-106: fields that must be stripped before anything leaves the machine."""
     rows = query_all(

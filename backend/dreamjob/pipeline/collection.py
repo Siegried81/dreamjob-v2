@@ -84,6 +84,7 @@ artefacts of the previous one (NFR-603).
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import hashlib
 import importlib
@@ -108,9 +109,10 @@ from dreamjob.db.repositories import knowledge as kb_repo
 from dreamjob.egress import client as egress_client
 from dreamjob.egress.client import EgressClient, FetchResult, RobotsDisallowed
 from dreamjob.jobs.runner import JobCancelled, JobContext, runner
-from dreamjob.pipeline import board_registry, declines, knowledge_base, planning
+from dreamjob.pipeline import board_registry, declines, discovery, knowledge_base, planning
 from dreamjob.pipeline import outcomes as outcome_rules
 from dreamjob.pipeline.declines import NoUsableSources
+from dreamjob.pipeline.dedup import normalise_domain
 
 
 def _is_ats(adapter: Any) -> bool:
@@ -505,6 +507,13 @@ class CollectionStats:
     people: set[str] = field(default_factory=set)
     by_adapter: dict[str, dict[str, int]] = field(default_factory=dict)
     stopped_by: str | None = None
+    #: The companies whose website, news or ATS board this run opened, which is
+    #: what ``max_companies`` bounds (FR-186).
+    visited: set[str] = field(default_factory=set)
+    #: Planned companies that ``max_companies`` keeps a place for.
+    held: set[str] = field(default_factory=set)
+    #: ``max_companies`` kept at least one per-company source from running.
+    company_cap_hit: bool = False
     #: FR-186: pages charged per collection stage, which is what a stage's
     #: reservation is spent against.
     pages_by_stage: dict[int, int] = field(default_factory=dict)
@@ -536,9 +545,11 @@ class CollectionStats:
             "blocked": self.blocked,
             "gone": self.gone,
             "companies": len(self.companies),
+            "companies_visited": len(self.visited),
             "people": len(self.people),
             "by_adapter": self.by_adapter,
             "stopped_by": self.stopped_by,
+            "company_cap_hit": self.company_cap_hit,
             "pages_by_stage": {str(k): v for k, v in self.pages_by_stage.items()},
         }
 
@@ -609,6 +620,24 @@ def _stage_allowance(
     return max(1, min(remaining, int(remaining * share)))
 
 
+def _company_cap_blocks(unit: _Unit, stats: CollectionStats, caps: Caps) -> bool:
+    """Does ``max_companies`` keep this source from running (FR-186)?
+
+    The cap bounds the companies *visited*, not the ones a job board names: a
+    general board can name more employers on its first pages than the cap
+    allows, and would close every company source before one was opened.  A
+    company already visited stays open, so its website, news and board count
+    once.  The others also leave room for the companies in ``stats.held``.
+    """
+    target = unit.visits
+    taken = stats.visited if target in stats.held else stats.visited | stats.held
+    unit.company_capped = (
+        target is not None and target not in stats.visited and len(taken) >= caps.max_companies
+    )
+    stats.company_cap_hit |= unit.company_capped
+    return unit.company_capped
+
+
 def _stage_exhausted(stats: CollectionStats) -> bool:
     """Has the wave now running spent its stage's reservation (FR-186)?
 
@@ -624,8 +653,6 @@ def _stage_exhausted(stats: CollectionStats) -> bool:
 def _cap_hit(stats: CollectionStats, caps: Caps, started: float) -> str | None:
     if stats.pages >= caps.max_pages:
         return "max_pages"
-    if len(stats.companies) >= caps.max_companies:
-        return "max_companies"
     if len(stats.people) >= caps.max_people:
         return "max_people"
     # The wall-clock budget the campaign carries (``max_duration_seconds``,
@@ -1005,10 +1032,22 @@ class _Unit:
     #: it to tell a verdict that merely confirms the live stamp from one that
     #: corrects it, so the feed carries the correction and not the repetition.
     activity_kind: str | None = None
+    #: ``max_companies`` kept it from running (:func:`_company_cap_blocks`).
+    company_capped: bool = False
 
     @property
     def id(self) -> str:
         return str(self.item["id"])
+
+    @property
+    def visits(self) -> str | None:
+        """The company this source is about, or ``None`` for a search (FR-186)."""
+        query = self.item.get("native_query")
+        if self.stage <= repo.STAGE_DISCOVER or not isinstance(query, dict):
+            return None
+        # A company not stored yet has no id: its site then stands for it.
+        return str(query.get("company_id") or query.get("slug")
+                   or normalise_domain(query.get("url")) or "") or None
 
     @property
     def adapter_key(self) -> str:
@@ -1178,7 +1217,7 @@ def _record_ledger(unit: _Unit) -> None:
 def _board_company(unit: _Unit, records: list[Any]) -> str | None:
     """The knowledge-base company that runs this board, created if it is new.
 
-    ``max_companies`` (FR-186) counts company rows, and until this ran the
+    The report's ``companies`` counts company rows, and until this ran the
     adapters that actually retrieve wrote vacancies whose employer existed only
     as a name: 7,500 companies could never materialise because no board ever
     produced one.  The identity is the board itself - ``(ats_vendor, ats_slug)``
@@ -1782,6 +1821,8 @@ async def collection_worker(ctx: JobContext) -> None:
                     declined=declined_now, declined_seen=declined_seen,
                 )
             )
+            # NFR-401: the companies an interrupted attempt opened still count.
+            stats.visited.update(u.visits for u in units if u.done and u.visits)
             if not units and declined_seen:
                 # No runnable source is a blocker, not an empty run.  A campaign
                 # that launches only to re-issue requests it has already been
@@ -1810,6 +1851,30 @@ async def collection_worker(ctx: JobContext) -> None:
             # exhausted budget shortens the run instead of deleting its tail.
             floor = max(1, caps.max_pages // max(1, len(units))) if units else 1
             harvested = False
+
+            def hold_places() -> None:
+                """Keep the company cap's free places for the companies the seeker
+                named, then those with the most adverts in the campaign's countries:
+                vendors run side by side and websites run before boards, so any
+                other source could take the last place first (FR-164, FR-186)."""
+                directives = repo.load_planning_inputs(campaign)["directives"]
+                countries = (planning.target_countries(directives)
+                             or repo.dominant_company_countries())
+                adverts = repo.adverts_by_company(countries)
+                companies = planning.named_companies(directives)
+                named = {c["id"] for c in companies}
+                named |= {normalise_domain(c["domain"]) for c in companies}
+                named |= {board["slug"] for board in discovery.company_boards(companies)}
+                targets = {u.visits for u in units if u.remaining > 0}
+                if not harvested:
+                    # Boards the harvest is about to plan need a place as well.
+                    targets |= {c["id"] for c in repo.companies_with_ats_board(limit=10_000)}
+                wanted = sorted(
+                    (t for t in targets - stats.visited if t and (t in named or t in adverts)),
+                    key=lambda t: (t not in named, -adverts.get(t, 0), t),
+                )
+                stats.held = set(wanted[:max(0, caps.max_companies - len(stats.visited))])
+
             # The same 20 slots the egress layer already bounds itself by
             # (DREAMJOB_HTTP_MAX_CONCURRENCY), spent on buckets rather than
             # left unused by a serial loop.
@@ -1828,14 +1893,28 @@ async def collection_worker(ctx: JobContext) -> None:
                 books.progress_made()
                 return stats.pages_done + sum(u.remaining for u in units)
 
-            for pass_limit in (floor, caps.max_pages_per_source):
+            # The last pass is for a company cap reached during the second: the
+            # sources it closed had pages reserved that discovery can now spend.
+            for pass_limit in (floor, caps.max_pages_per_source, None):
+                if pass_limit is None:
+                    if not stats.company_cap_hit:
+                        break
+                    pass_limit = caps.max_pages_per_source
                 # One wave per collection stage, in stage order: the sources
                 # that find companies still finish before the ones that need a
                 # company to read (FR-181).  Inside a wave the buckets run
                 # together, which is where the four-hour window comes from.
                 ran_stages: set[int] = set()
                 while not stats.stopped_by:
-                    pending = [u for u in units if u.stage not in ran_stages and u.remaining > 0]
+                    # Again before each wave: the last one found adverts and boards.
+                    hold_places()
+                    # A source the company cap closed is left out, or its stage
+                    # would hold back pages the others can use.
+                    pending = [
+                        u for u in units
+                        if u.stage not in ran_stages and u.remaining > 0
+                        and not _company_cap_blocks(u, stats, caps)
+                    ]
                     if not pending:
                         break
                     stage = min(u.stage for u in pending)
@@ -2239,7 +2318,7 @@ def prune_raw_documents(campaign_id: str | None = None, limit: int = RAW_DOCUMEN
 
 def _run_outcome(stats: CollectionStats) -> str:
     """What the run achieved, in one word, for the audit trail (FR-185)."""
-    if stats.records and not stats.errors and not stats.stopped_by:
+    if stats.records and not (stats.errors or stats.stopped_by or stats.company_cap_hit):
         return "completed"
     if stats.records:
         return "partial"
@@ -2634,13 +2713,17 @@ async def _run_wave(
                 return
             if unit.remaining <= 0:
                 continue
-            if slots is None:
+            async with slots or contextlib.nullcontext():
+                # Tested and counted once the slot is held, with no await in
+                # between: buckets waiting here must not share the last place.
+                if stats.stopped_by or _stage_exhausted(stats):
+                    return
+                if _company_cap_blocks(unit, stats, caps):
+                    continue
+                if unit.visits:
+                    stats.visited.add(unit.visits)
                 await _run_unit(unit, min(pass_limit, unit.pages), books, stats, caps,
                                 started, completed, total_pages)
-            else:
-                async with slots:
-                    await _run_unit(unit, min(pass_limit, unit.pages), books, stats, caps,
-                                    started, completed, total_pages)
 
     if len(buckets) <= 1:
         # One bucket is the serial case, and it stays exactly serial: no task,
@@ -2984,23 +3067,26 @@ def _settle(unit: _Unit, stats: CollectionStats, campaign_id: str) -> None:
         campaign_id,
         had_success=bool(stats.adapter(unit.adapter_key)["records"]),
     )
+    # A source the company cap closed says so even when another cap ended the
+    # run later: raising that other one would not reopen it.
+    stopped_by = "max_companies" if unit.company_capped else stats.stopped_by
     if not unit.started:
         if unit.remaining <= 0:
             # Every page of this item was already fetched by the run this one
             # resumed (NFR-401): it is finished, not waiting.  Its outcome was
             # written by the run that did the work and is left alone.
             repo.update_plan_item(unit.id, {"status": "done", "last_error": None})
-        elif stats.stopped_by:
+        elif stopped_by:
             repo.update_plan_item(
                 unit.id,
                 {
                     "status": "planned",
-                    "last_error": f"not started: {stats.stopped_by} (FR-186)",
+                    "last_error": f"not started: {stopped_by} (FR-186)",
                     # FR-186: the budget, not a fault.  4,664 items in one
                     # campaign ended here and every one of them was reported as
                     # a collection error.
                     "outcome_state": "capped",
-                    "outcome_reason": f"not started: {stats.stopped_by} (FR-186)",
+                    "outcome_reason": f"not started: {stopped_by} (FR-186)",
                 },
             )
         else:
@@ -3019,10 +3105,10 @@ def _settle(unit: _Unit, stats: CollectionStats, campaign_id: str) -> None:
                 },
             )
         return
-    if stats.stopped_by and unit.remaining > 0 and not outcome.errors:
+    if stopped_by and unit.remaining > 0 and not outcome.errors:
         # Bounded by a cap, not finished: leave it runnable so that raising the
         # cap continues it from its checkpoint (FR-186).
-        reason = f"stopped by cap: {stats.stopped_by} (FR-186)"
+        reason = f"stopped by cap: {stopped_by} (FR-186)"
         repo.update_plan_item(
             unit.id,
             {"status": "planned", "last_error": reason, **_outcome_columns(unit, "capped", reason)},

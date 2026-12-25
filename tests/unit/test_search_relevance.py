@@ -370,6 +370,7 @@ def test_the_history_still_decides_when_the_dream_job_is_silent():
         ("Data Analyst", "Poste ouvert aux profils débutants.", "junior"),
         ("Finance Manager", "Junior profiles welcome.", "manager"),
         ("Data Internship", None, "intern"),
+        ("Staff Data Scientist", None, "principal"),
         ("Marketing Assistant", "This is a 6-month internship.", "intern"),
     ],
 )
@@ -380,3 +381,40 @@ def test_a_body_does_not_lend_the_job_someone_elses_level(
     from dreamjob.pipeline.opportunities import infer_seniority
 
     assert infer_seniority(title, body) == expected
+
+
+@pytest.mark.parametrize(
+    ("location", "expected"),
+    [("Bordeaux", "FR"), ("Schaerbeek", "BE"), ("Malines", "BE"), ("Europe", "BE"),
+     ("EU", "BE"), ("UK", "GB"), (None, "BE")],
+)
+def test_the_adverts_town_outranks_the_employers_country(
+    monkeypatch, location: str | None, expected: str
+) -> None:
+    """The employer's country is only the fallback, for a town nobody can place."""
+    from dreamjob.pipeline import locate
+    from dreamjob.pipeline.opportunities import normalise_vacancy
+
+    # Placing the row on the map reads the database, and is not what is tested.
+    monkeypatch.setattr(locate, "place_now", lambda record, company: record)
+    record = normalise_vacancy({"title": "AI Engineer", "location": location}, {"country": "BE"})
+    assert record["country"] == expected
+
+
+@pytest.mark.parametrize(
+    ("location", "expected"),
+    [
+        ("Saint-Gilles-Croix-de-Vie", None),
+        ("Saint-Josse-sur-Mer", None),
+        ("Mons-en-Barœul", None),
+        ("Saint-Josse-ten-Noode", "BE"),
+        ("Woluwe-Saint-Lambert", "BE"),
+        ("Berchem-Sainte-Agathe", "BE"),
+    ],
+)
+def test_a_french_compound_town_is_not_the_belgian_one_it_starts_with(
+    location: str, expected: str | None
+) -> None:
+    from dreamjob.adapters.vacancy_source import country_from_location
+
+    assert country_from_location(location) == expected

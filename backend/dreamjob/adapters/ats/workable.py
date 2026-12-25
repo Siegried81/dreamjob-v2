@@ -51,6 +51,7 @@ from typing import Any
 
 from dreamjob.adapters.ats.common import ATSAdapter
 from dreamjob.adapters.base import PlanItem, RawRecord, register_adapter
+from dreamjob.adapters.registries.common import stated_none
 from dreamjob.adapters.vacancy_source import (
     application_route,
     country_from_location,
@@ -175,6 +176,8 @@ class WorkableAdapter(ATSAdapter):
                     break
                 results = payload.get("results") or []
                 if not results:
+                    if stated_none(payload, listing="results") and not payload.get("total"):
+                        self.record_stated_empty()
                     break
                 pages.append(
                     RawRecord(

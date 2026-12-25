@@ -494,3 +494,49 @@ the 2,823 Belgian vacancies of the 24/12 backup, 148 lose the level the body
 gave them or get a lower one, and rows with no level go from 1,859 to 2,000.
 The seniority filter and the seniority part of the score change for those rows;
 stored opportunities change only when their campaign is synthesised again.
+A "Staff Data Scientist" title now reads as principal, like "Staff Engineer".
+
+## 2026-12-24: the advert's town decides before the employer's country
+
+An advert with no country took its employer's. It now takes the country of its
+own town first, when that town is known, so a Bordeaux job at a firm that mostly
+hires in Belgium is French. The town list gained the Brussels municipalities and
+the Belgian towns seen in stored adverts, in French and Dutch. A location of
+"EU" no longer counts as a country, and "UK" is stored as `GB`. A French
+compound name is no longer read as the Belgian town it starts with
+(Mons-en-Barœul, Saint-Gilles-Croix-de-Vie); "Saint-Gilles" alone is read as
+the Brussels one.
+
+## 2026-12-25: the company cap counts the companies visited
+
+`max_companies` counted every employer a job board named and ended the whole
+collection run. An autopilot run (cap 40) stopped at page 15 of 324 because one
+general board had named 89; 54 of its 57 EURES searches were never sent.
+
+It now counts the companies whose website, news or ATS board the run opens, one
+company once. Past the cap, the sources of other companies are left `planned`
+and the searches go on, bounded by the page and duration caps. Autopilot runs
+therefore take longer and return more jobs. `stopped_by` no longer takes the
+value `max_companies`: the report says `company_cap_hit` and
+`companies_visited`, and the run is recorded as `partial`.
+
+The places under the cap go first to the companies the job seeker named, then to
+those with stored adverts in the campaign's countries, the most adverts first.
+The company's own country is a weak hint: few boards state one, and it names the
+head office. On a copy of the 24/12 database, the plan of a Belgian campaign
+with a cap of 40 went from 1 to 26 employers that had already advertised in
+Belgium. The run holds the free places for them in that order, before each
+stage, so the websites, which are read before the ATS boards, cannot use them
+up. A named company is matched to the stored one by board, domain or name, and
+a company not stored yet counts once per website.
+
+## 2026-12-25: an empty Lever, Workday or Workable board is not a breakage
+
+These boards answer a query without results with an empty list. It was recorded
+as `failed`, "the source layout has probably changed", and lowered the source's
+extraction rate. It is now `no_matches`, as for the other ATS vendors, so fewer
+sources count as failed. A reply without the expected list is still a failure.
+
+Workday gives its total on the first page only. Read outside a campaign (new
+adverts, watchlist), a board stopped at 40 postings; it is now read to its end
+or to the caller's limit, 200 for new adverts.
