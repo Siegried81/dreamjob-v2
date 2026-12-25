@@ -489,13 +489,34 @@ _CITY_COUNTRY = {
     "brugge": "BE", "namur": "BE", "namen": "BE", "hasselt": "BE", "mechelen": "BE",
     "kortrijk": "BE", "aalst": "BE", "mons": "BE", "wavre": "BE", "zaventem": "BE",
     "diegem": "BE", "waregem": "BE", "roeselare": "BE",
+    # The other Brussels municipalities and the Belgian towns adverts name, in
+    # the spellings they use.  Left out because another country's town is meant
+    # as often: Hoboken, Waterloo, Essen, Saint-Nicolas.
+    "anderlecht": "BE", "auderghem": "BE", "oudergem": "BE", "etterbeek": "BE", "evere": "BE",
+    "ganshoren": "BE", "ixelles": "BE", "elsene": "BE", "jette": "BE", "koekelberg": "BE",
+    "molenbeek": "BE", "saint-gilles": "BE", "sint-gillis": "BE", "saint-josse": "BE",
+    "sint-joost": "BE", "schaerbeek": "BE", "schaarbeek": "BE", "uccle": "BE", "ukkel": "BE",
+    "watermael-boitsfort": "BE", "watermaal-bosvoorde": "BE", "woluwe": "BE",
+    "neder-over-heembeek": "BE", "aartselaar": "BE", "alost": "BE", "beerse": "BE",
+    "beersel": "BE", "berchem": "BE", "braine-l'alleud": "BE", "brabant flamand": "BE",
+    "courtrai": "BE", "evergem": "BE", "everghem": "BE", "grimbergen": "BE",
+    "heusden-zolder": "BE", "kontich": "BE", "linkebeek": "BE", "lokeren": "BE",
+    "machelen": "BE", "malines": "BE", "melsele": "BE", "nivelles": "BE", "nijvel": "BE",
+    "oud-heverlee": "BE", "overijse": "BE", "roulers": "BE", "vilvoorde": "BE",
+    "vilvorde": "BE", "wijnegem": "BE", "wilrijk": "BE", "ypres": "BE", "ieper": "BE",
     "amsterdam": "NL", "rotterdam": "NL", "utrecht": "NL", "eindhoven": "NL",
     "the hague": "NL", "den haag": "NL", "groningen": "NL", "eersel": "NL",
     "paris": "FR", "lyon": "FR", "lille": "FR", "toulouse": "FR", "nantes": "FR",
+    "bordeaux": "FR", "marseille": "FR",
     "berlin": "DE", "munich": "DE", "münchen": "DE", "hamburg": "DE", "cologne": "DE",
     "köln": "DE", "frankfurt": "DE", "dresden": "DE", "stuttgart": "DE",
     "london": "GB", "manchester": "GB", "dublin": "IE",
 }
+
+
+#: What turns a town's name into another, French one: Saint-Gilles-Croix-de-Vie
+#: and Mons-en-Baroeul are not the Belgian towns they start with.
+_FRENCH_COMPOUND = r"(?!-(?:croix|en|sur|les|lès)\b)"
 
 
 def country_from_location(*signals: Any) -> str | None:
@@ -504,14 +525,17 @@ def country_from_location(*signals: Any) -> str | None:
         if not signal:
             continue
         text = str(signal).strip()
+        if text.upper() == "EU":
+            # A region, not a country: it must not stand in for one.
+            continue
         if len(text) == 2 and text.isalpha():
-            return text.upper()
+            return _COUNTRY_CODES.get(text.lower(), text.upper())
         lowered = text.lower()
         for name, code in _COUNTRY_CODES.items():
             if re.search(rf"\b{re.escape(name)}\b", lowered):
                 return code
         for city, code in _CITY_COUNTRY.items():
-            if re.search(rf"\b{re.escape(city)}\b", lowered):
+            if re.search(rf"\b{re.escape(city)}\b{_FRENCH_COMPOUND}", lowered):
                 return code
     return None
 

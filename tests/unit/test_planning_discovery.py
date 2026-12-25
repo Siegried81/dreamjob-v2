@@ -231,6 +231,61 @@ def test_a_board_the_knowledge_base_already_knows_is_planned(db, tmp_path, monke
     assert items[0]["native_query"]["company_name"] == "Delta NV"
 
 
+def test_boards_that_already_hire_in_the_target_country_are_planned_first(
+    db, tmp_path, monkeypatch
+):
+    """FR-164, FR-186: a tight company cap goes to the employers with local adverts."""
+    seeker = _seeker()
+    campaign_id = _campaign(
+        seeker, caps={"max_pages": 100, "max_companies": 3},
+        company_type={"include_companies": [
+            {"name": "Named", "ats_vendor": "recruitee", "ats_slug": "named"}]},
+    )
+    _ats_catalogue("recruitee")
+    _registry(monkeypatch, tmp_path, [])
+    # Most recently seen first is the order the knowledge base gives them in.
+    for day, (slug, adverts) in enumerate(
+        {"many": ["BE", "BE"], "one": ["US", "NL"], "abroad": ["DE"], "silent": []}.items(), 1
+    ):
+        company_id = insert_row("company", {
+            "normalised_name": slug, "name": slug, "ats_vendor": "recruitee",
+            "ats_slug": slug, "collected_at": f"2026-12-0{day}T00:00:00Z"})
+        for country in adverts:
+            insert_row("vacancy", {"company_id": company_id, "title": "Data Engineer",
+                                   "country": country, "collected_at": utcnow()})
+
+    summary = planning.generate_plan(campaign_id, seeker, use_llm=False)
+
+    slugs = [i["native_query"]["slug"] for i in _items(summary, "ats.recruitee")]
+    assert slugs[:3] == ["named", "many", "one"]
+
+
+def test_a_named_company_is_matched_to_the_stored_one(db):
+    """FR-143: by board, then domain, then a name only one company has."""
+    ids = {
+        key: insert_row("company", {"normalised_name": name, "name": name, "domain": domain,
+                                    "ats_vendor": vendor, "ats_slug": slug,
+                                    "collected_at": utcnow()})
+        for key, name, domain, vendor, slug in (
+            ("board", "acme", None, "lever", "acme"),
+            ("host", "job host", "jobs.lever.co", None, None),
+            ("domain", "bravo", "bravo.example", "recruitee", "bravo"),
+            ("name", "charlie", None, None, None),
+            ("twin 1", "delta", None, None, None),
+            ("twin 2", "delta", None, None, None),
+        )
+    }
+    named = planning.named_companies({"company_type": {"include_companies": [
+        {"name": "Acme", "domain": "https://jobs.lever.co/acme"},
+        {"name": "Bravo Group", "domain": "https://www.bravo.example"},
+        {"name": "Charlie NV"},
+        {"name": "Delta"},
+    ]}})
+
+    assert [c["id"] for c in named] == [ids["board"], ids["domain"], ids["name"], None]
+    assert named[1]["ats_slug"] == "bravo"
+
+
 def test_boards_never_enter_the_company_inventory(db, tmp_path, monkeypatch):
     """Section 2.8: a board slug is a route, not a company to look up in a register.
 

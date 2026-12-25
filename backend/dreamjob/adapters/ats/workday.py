@@ -32,6 +32,7 @@ from typing import Any
 
 from dreamjob.adapters.ats.common import DEFAULT_MAX_RECORDS, ATSAdapter, company_targets
 from dreamjob.adapters.base import AdapterCapabilities, PlanItem, RawRecord, register_adapter
+from dreamjob.adapters.registries.common import stated_none
 from dreamjob.adapters.vacancy_source import (
     UnusableQuery,
     application_route,
@@ -142,6 +143,7 @@ class WorkdayAdapter(ATSAdapter):
             limit = self.limit_of(item)
             offset = (one_page - 1) * PAGE_SIZE if one_page else 0
             limit = min(limit, PAGE_SIZE) if one_page else limit
+            total = 0
             while len(postings) < limit:
                 listing = await self._get(
                     f"{base}/jobs",
@@ -162,8 +164,13 @@ class WorkdayAdapter(ATSAdapter):
                     break
                 page = payload.get("jobPostings") or []
                 postings.extend((posting, listing.raw_document_id) for posting in page)
+                if stated_none(payload, listing="jobPostings") and not payload.get("total"):
+                    self.record_stated_empty()
                 offset += PAGE_SIZE
-                if len(page) < PAGE_SIZE or offset >= int(payload.get("total") or 0):
+                # Workday counts the postings on the first page only: the next
+                # ones answer ``"total": 0`` and still carry postings.
+                total = total or int(payload.get("total") or 0)
+                if len(page) < PAGE_SIZE or offset >= total:
                     break
                 if one_page:
                     break

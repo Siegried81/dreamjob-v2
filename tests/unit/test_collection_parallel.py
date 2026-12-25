@@ -25,6 +25,7 @@ canned answer and the adapters are stubs in the normal registry.
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -39,7 +40,7 @@ from dreamjob.adapters.base import (
     register_adapter,
 )
 from dreamjob.config import get_settings
-from dreamjob.db.connection import insert_row, query_all, query_one, upsert_row, utcnow
+from dreamjob.db.connection import execute, insert_row, query_all, query_one, upsert_row, utcnow
 from dreamjob.db.migrator import migrate
 from dreamjob.db.repositories import campaigns as campaign_repo
 from dreamjob.db.repositories import knowledge as kb_repo
@@ -141,9 +142,10 @@ def _plan_item(campaign_id: str, adapter_key: str, query: dict, pages: int = 1) 
     )
 
 
-def _run(campaign_id: str, seeker: str) -> str:
+def _run(campaign_id: str, seeker: str, checkpoint: dict | None = None) -> str:
     job_id = runner.create(collection.JOB_KIND, campaign_id=campaign_id, job_seeker_id=seeker)
-    ctx = JobContext(job_id=job_id, campaign_id=campaign_id, job_seeker_id=seeker, checkpoint={})
+    ctx = JobContext(job_id=job_id, campaign_id=campaign_id, job_seeker_id=seeker,
+                     checkpoint=checkpoint or {})
     asyncio.run(collection.collection_worker(ctx))
     return job_id
 
@@ -304,6 +306,37 @@ class _Aggregator(_Base):
 
 
 @register_adapter
+class _Site(_Aggregator):
+    """A paginated per-company source that names an employer on every page."""
+
+    key = "par.site"
+    source_type = SourceType.WEBSITE
+    capabilities = AdapterCapabilities(pagination=True)
+
+
+@register_adapter
+class _Pager(_Base):
+    """A paginated board that names an employer nobody has seen on every page."""
+
+    key = "par.pager"
+    display_name = "Pager"
+    source_type = SourceType.JOB_BOARD
+    capabilities = AdapterCapabilities(pagination=True)
+    API = "https://pager.test/jobs"
+    EMPLOYERS = ("Alder", "Birch", "Cedar", "Dogwood", "Elm", "Fir", "Ginkgo", "Hazel", "Ivy",
+                 "Juniper", "Kapok", "Larch")
+    served = 0
+
+    async def fetch(self, item: PlanItem) -> list[RawRecord]:
+        await self.egress.fetch(self.API)
+        name = self.EMPLOYERS[type(self).served]
+        type(self).served += 1
+        return [RawRecord(url=self.API, content="{}",
+                          meta={"title": f"{name} Engineer", "company_name_raw": f"{name} NV",
+                                "country": "BE"})]
+
+
+@register_adapter
 class _HalfDead(_Base):
     """A source one of whose two boards is gone: it still returns the other."""
 
@@ -328,6 +361,7 @@ def _reset_stubs():
     _Gate.reset()
     _Tenant.live = 0
     _Tenant.peak = 0
+    _Pager.served = 0
     yield
 
 
@@ -606,3 +640,196 @@ def test_an_aggregators_employer_becomes_a_company_with_a_source(db, no_network)
         companies[0]["id"]
     }
     assert kb_repo.provenance_for("company", companies[0]["id"])
+
+
+def _company_item(campaign_id: str, adapter_key: str, stage: int, pages: int = 1, **query) -> None:
+    campaign_repo.insert_plan_item(
+        campaign_id,
+        {"adapter_key": adapter_key, "native_query": query, "estimated_pages": pages,
+         "caps": {"stage": stage}, "created_at": utcnow()},
+    )
+
+
+def _capped_plan(seeker: str, **caps) -> str:
+    """Four boards of three pages, then the websites and ATS boards of companies A to C."""
+    campaign_id = _campaign(seeker, caps={"max_pages_per_source": 3, "max_companies": 2, **caps})
+    paged = AdapterCapabilities(pagination=True).__dict__
+    _catalogue("par.pager", query_capabilities=paged)
+    _catalogue("par.site", source_type="website", query_capabilities=paged)
+    _catalogue("par.tenant", source_type="ats")
+    for n in range(4):
+        _plan_item(campaign_id, "par.pager", {"queries": [f"data {n}"]}, pages=3)
+    for name in "abc":
+        _company_item(campaign_id, "par.site", campaign_repo.STAGE_DEEPEN, 2, company_id=name)
+        _company_item(campaign_id, "par.tenant", campaign_repo.STAGE_HARVEST,
+                      company_id=name, slug=name)
+    return campaign_id
+
+
+def _by_company(campaign_id: str) -> dict[tuple[str, str], dict]:
+    return {
+        (i["adapter_key"], i["native_query"]["company_id"]): i
+        for i in campaign_repo.list_plan_items(campaign_id)
+        if "company_id" in i["native_query"]
+    }
+
+
+def _stats(job_id: str) -> dict:
+    row = query_one("SELECT checkpoint FROM job_run WHERE id = ?", (job_id,))
+    return json.loads(row["checkpoint"])["stats"]
+
+
+def test_the_company_cap_counts_the_companies_visited(db, no_network):
+    """FR-186: the boards name twelve employers, and the cap of two still opens
+    two companies, each with its website and its board."""
+    seeker = _seeker()
+    campaign_id = _capped_plan(seeker, max_pages=100)
+
+    stats = _stats(_run(campaign_id, seeker))
+
+    status = {k: i["status"] for k, i in _by_company(campaign_id).items()}
+    assert status == {
+        ("par.site", "a"): "done", ("par.tenant", "a"): "done",
+        ("par.site", "b"): "done", ("par.tenant", "b"): "done",
+        ("par.site", "c"): "planned", ("par.tenant", "c"): "planned",
+    }
+    left = _by_company(campaign_id)["par.tenant", "c"]
+    assert left["last_error"] == "not started: max_companies (FR-186)"
+    assert stats["companies_visited"] == 2 and stats["company_cap_hit"]
+    assert _Pager.served == 12, "every search is still run"
+
+
+def test_pages_a_closed_company_source_reserved_go_back_to_the_search(db, no_network):
+    """FR-186: the page cap is spent in full, and is not blamed for the company cap."""
+    seeker = _seeker()
+    campaign_id = _capped_plan(seeker, max_pages=16)
+
+    assert _stats(_run(campaign_id, seeker))["pages"] == 16
+    assert _by_company(campaign_id)["par.site", "c"]["last_error"] == (
+        "not started: max_companies (FR-186)"
+    )
+
+
+def test_a_resumed_run_counts_the_companies_already_visited(db, no_network):
+    """NFR-401: an interrupted attempt's visits are read back from its pages."""
+    seeker = _seeker()
+    campaign_id = _capped_plan(seeker, max_pages=100)
+    opened = _by_company(campaign_id)["par.site", "c"]["id"]
+
+    _run(campaign_id, seeker, checkpoint={"completed": {opened: 1}})
+
+    status = {k: i["status"] for k, i in _by_company(campaign_id).items()}
+    assert status["par.site", "c"] == status["par.tenant", "c"] == "done"
+    assert status["par.site", "b"] == status["par.tenant", "b"] == "planned"
+
+
+def test_a_board_found_past_the_cap_is_planned_and_says_why(db, no_network):
+    """FR-186: a board the run's own discovery found is not dropped in silence."""
+    seeker = _seeker()
+    campaign_id = _capped_plan(seeker, max_pages=100)
+    insert_row("company", {"id": "d", "name": "Delta NV", "normalised_name": "delta",
+                           "collected_at": utcnow(), "ats_vendor": "recruitee",
+                           "ats_slug": "delta"})
+
+    _run(campaign_id, seeker)
+
+    found = _by_company(campaign_id)["par.tenant", "d"]
+    assert found["status"] == "planned"
+    assert found["last_error"] == "not started: max_companies (FR-186)"
+
+
+def test_boards_that_hire_in_the_target_country_are_opened_first(db, no_network):
+    """FR-164, FR-186: their places are held, from the websites read first as well."""
+    seeker = _seeker()
+    campaign_id = _campaign(seeker, caps={"max_pages": 100, "max_companies": 3})
+    execute("UPDATE directive_set SET company_type = ?", (json.dumps(
+        {"include_companies": [{"name": "E", "ats_vendor": "tenant", "ats_slug": "e"}]}),))
+    _catalogue("par.pager", source_type="ats")
+    _catalogue("par.tenant", source_type="ats")
+    _catalogue("par.site", source_type="website")
+    for name in "ac":
+        _company_item(campaign_id, "par.site", campaign_repo.STAGE_DEEPEN,
+                      company_id=name, slug=name)
+    for name in "abcd":
+        insert_row("company", {"id": name, "name": name, "normalised_name": name,
+                               "collected_at": utcnow()})
+        _company_item(campaign_id, "par.pager" if name in "ab" else "par.tenant",
+                      campaign_repo.STAGE_HARVEST, company_id=name, slug=name)
+    for name in "bd":
+        insert_row("vacancy", {"company_id": name, "title": "Data Engineer", "country": "BE",
+                               "collected_at": utcnow()})
+
+    _company_item(campaign_id, "par.tenant", campaign_repo.STAGE_HARVEST, slug="e")
+
+    _run(campaign_id, seeker)
+
+    opened = {i["native_query"]["slug"] for i in campaign_repo.list_plan_items(campaign_id)
+              if i["status"] != "planned"}
+    assert opened == {"b", "d", "e"}
+
+
+def _hiring_company(name: str, adverts: int, **columns) -> None:
+    insert_row("company", {"id": name, "name": name, "normalised_name": name,
+                           "collected_at": utcnow(), **columns})
+    for _ in range(adverts):
+        insert_row("vacancy", {"company_id": name, "title": "Data Engineer", "country": "BE",
+                               "collected_at": utcnow()})
+
+
+def test_held_places_go_to_named_companies_then_to_the_most_adverts(db, no_network):
+    """FR-164, FR-186: more candidates than places, so their rank decides."""
+    seeker = _seeker()
+    campaign_id = _campaign(seeker, caps={"max_pages": 100, "max_companies": 2})
+    execute("UPDATE directive_set SET company_type = ?", (json.dumps(
+        {"include_companies": [{"name": "Named NV", "domain": "https://www.named.example"}]}),))
+    _catalogue("par.pager", source_type="ats")
+    _catalogue("par.tenant", source_type="ats")
+    for name, adverts in {"a": 1, "b": 1, "c": 3}.items():
+        _hiring_company(name, adverts)
+    _hiring_company("n", 0, domain="named.example")
+    for name in "abcn":
+        _company_item(campaign_id, "par.pager" if name in "ab" else "par.tenant",
+                      campaign_repo.STAGE_HARVEST, company_id=name, slug=name)
+
+    _run(campaign_id, seeker)
+
+    opened = {i["native_query"]["slug"] for i in campaign_repo.list_plan_items(campaign_id)
+              if i["status"] != "planned"}
+    assert opened == {"c", "n"}
+
+
+def test_a_local_board_the_harvest_will_plan_keeps_its_place(db, no_network):
+    """The websites are read first and would use the only place up."""
+    seeker = _seeker()
+    campaign_id = _campaign(seeker, caps={"max_pages": 100, "max_companies": 1})
+    _catalogue("par.site", source_type="website")
+    _catalogue("par.tenant", source_type="ats")
+    _hiring_company("local", 1, ats_vendor="recruitee", ats_slug="local")
+    _company_item(campaign_id, "par.site", campaign_repo.STAGE_DEEPEN, company_id="other")
+
+    _run(campaign_id, seeker)
+
+    opened = {i["adapter_key"] for i in campaign_repo.list_plan_items(campaign_id)
+              if i["status"] != "planned"}
+    assert opened == {"par.tenant"}
+
+
+def test_a_site_of_a_company_not_stored_yet_counts_as_a_visit(db, no_network):
+    seeker = _seeker()
+    campaign_id = _campaign(seeker, caps={"max_pages": 100, "max_companies": 2})
+    _catalogue("par.site", source_type="website")
+    for name in "abc":
+        _company_item(campaign_id, "par.site", campaign_repo.STAGE_DEEPEN,
+                      url=f"https://{name}.example")
+
+    _run(campaign_id, seeker)
+
+    states = [i["status"] for i in campaign_repo.list_plan_items(campaign_id)]
+    assert states.count("planned") == 1
+
+
+def test_a_run_the_company_cap_cut_short_is_partial():
+    stats = collection.CollectionStats(records=5)
+    assert collection._run_outcome(stats) == "completed"
+    stats.company_cap_hit = True
+    assert collection._run_outcome(stats) == "partial"

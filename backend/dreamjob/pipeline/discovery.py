@@ -350,6 +350,7 @@ def company_boards(companies: list[dict]) -> list[dict[str, Any]]:
                 "id": company.get("id") or company.get("company_id"),
                 "country": str(company.get("country") or "").strip().upper()[:2],
                 "source": origin,
+                "named": bool(company.get("named")),
             }
         )
     return out
@@ -357,6 +358,9 @@ def company_boards(companies: list[dict]) -> list[dict[str, Any]]:
 
 def _board_sort_key(board: dict[str, Any], wanted: set[str]) -> tuple:
     """Campaign geography first, then unknown, then the rest - then stable.
+
+    This orders the registry file on its own; :func:`board_targets` then puts the
+    employers with adverts in the campaign's countries ahead of it.
 
     Boards are *not* filtered by country: only 900-1,500 of the ~14,600 live
     boards have a Benelux presence, and the company count is the design
@@ -377,16 +381,19 @@ def board_targets(
     adapter_keys: set[str],
     countries: list[str] | None = None,
     limit: int = DEFAULT_MAX_BOARDS,
+    local_adverts: dict[str, int] | None = None,
 ) -> tuple[dict[str, list[dict[str, Any]]], dict[str, int]]:
     """Every board this campaign may read, grouped by vendor (FR-162, FR-186).
 
     Only vendors with a selected, enabled catalogue entry survive: the registry
     holds Workable and Teamtailor boards long before those adapters exist, and a
     plan item for an adapter that is not registered is a plan item that fails
-    (IR-101, FR-164).  Named companies and knowledge-base rows come first, so a
-    ``max_companies`` cut falls on the registry tail rather than on the company
-    the job seeker asked for by name.
+    (IR-101, FR-164).  The companies the job seeker named come first, then those
+    with the most stored adverts in the campaign's countries (``local_adverts``,
+    by company id), then the board's own country.  A ``max_companies`` cut then
+    falls on the boards least likely to hold a job the campaign can use.
     """
+    local_adverts = local_adverts or {}
     wanted = {c.upper() for c in (countries or [])}
     seen: set[tuple[str, str]] = set()
     boards: dict[str, list[dict[str, Any]]] = {}
@@ -394,38 +401,47 @@ def board_targets(
     total = 0
 
     ordered_registry = sorted(registry, key=lambda b: _board_sort_key(b, wanted))
-    groups = (
-        ("directives", company_boards(companies)),
-        ("knowledge_base", company_boards(list(knowledge_base or []))),
-        ("registry", ordered_registry),
-    )
-    for origin, group in groups:
-        for board in group:
-            vendor = board["ats_vendor"]
-            if f"{ATS_ADAPTER_PREFIX}{vendor}" not in adapter_keys:
-                counts["unsupported_vendor"] += 1
-                continue
-            key = (vendor, board["slug"].lower())
-            if key in seen:
-                continue
-            if total >= limit:
-                break
-            seen.add(key)
-            total += 1
-            counts[origin] += 1
-            boards.setdefault(vendor, []).append(
-                {
-                    "slug": board["slug"],
-                    "ats_vendor": vendor,
-                    "name": board.get("name") or "",
-                    "id": board.get("id"),
-                    # FR-166/NFR-402: the plan item says where its target came
-                    # from, so a board that 404s can be traced to the registry
-                    # row that named it.  Stable across re-plans, so it does not
-                    # change the item's identity.
-                    "native_query": {"discovered_via": board.get("source") or origin},
-                }
-            )
+    candidates = [
+        (origin, board)
+        for origin, group in (
+            ("directives", company_boards(companies)),
+            ("knowledge_base", company_boards(list(knowledge_base or []))),
+            ("registry", ordered_registry),
+        )
+        for board in group
+    ]
+
+    def priority(candidate: tuple[str, dict[str, Any]]) -> tuple:
+        board = candidate[1]
+        return (not board.get("named"), -local_adverts.get(str(board.get("id")), 0),
+                _board_sort_key(board, wanted)[0])
+
+    for origin, board in sorted(candidates, key=priority):
+        vendor = board["ats_vendor"]
+        if f"{ATS_ADAPTER_PREFIX}{vendor}" not in adapter_keys:
+            counts["unsupported_vendor"] += 1
+            continue
+        key = (vendor, board["slug"].lower())
+        if key in seen:
+            continue
+        if total >= limit:
+            break
+        seen.add(key)
+        total += 1
+        counts[origin] += 1
+        boards.setdefault(vendor, []).append(
+            {
+                "slug": board["slug"],
+                "ats_vendor": vendor,
+                "name": board.get("name") or "",
+                "id": board.get("id"),
+                # FR-166/NFR-402: the plan item says where its target came
+                # from, so a board that 404s can be traced to the registry
+                # row that named it.  Stable across re-plans, so it does not
+                # change the item's identity.
+                "native_query": {"discovered_via": board.get("source") or origin},
+            }
+        )
     counts["total"] = total
     return boards, counts
 
@@ -595,6 +611,7 @@ def discover(
     adapter_for: Callable[[str], Any] | None = None,
     registry_path: Path | str | None = None,
     knowledge_base_boards: Callable[[], list[dict]] | None = None,
+    local_adverts: dict[str, int] | None = None,
 ) -> Discovery:
     """Build every fetchable target for the selected sources (FR-162, FR-186).
 
@@ -622,6 +639,7 @@ def discover(
             adapter_keys=adapter_keys,
             countries=list(countries or []),
             limit=limit,
+            local_adverts=local_adverts,
         )
         found.stats["boards"] = counts
         found.deterministic_keys |= {

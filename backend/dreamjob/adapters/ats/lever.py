@@ -64,7 +64,10 @@ class LeverAdapter(ATSAdapter):
                     postings = json.loads(result.text)
                 except ValueError:
                     break
-                if not isinstance(postings, list) or not postings:
+                if postings == []:
+                    self.record_stated_empty()
+                    break
+                if not isinstance(postings, list):
                     break
                 out.append(
                     RawRecord(

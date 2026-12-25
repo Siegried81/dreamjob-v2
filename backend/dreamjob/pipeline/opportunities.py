@@ -32,6 +32,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from dreamjob.adapters.vacancy_source import country_from_location
 from dreamjob.db.connection import from_json, query_all
 from dreamjob.db.repositories import campaigns as campaign_repo
 from dreamjob.db.repositories import opportunities as repo
@@ -107,7 +108,8 @@ _SENIORITY_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         r"\b(director|directeur|head of|hoofd van|responsable de)\b", re.I)),
     (dir_mod.Seniority.MANAGER.value, re.compile(
         r"\b(manager|teamleider|team ?lead(er)? of|gerant)\b", re.I)),
-    (dir_mod.Seniority.PRINCIPAL.value, re.compile(r"\b(principal|staff engineer|expert)\b", re.I)),
+    (dir_mod.Seniority.PRINCIPAL.value, re.compile(
+        r"\b(principal|staff ([a-z]+ ){0,2}(engineer|scientist)|expert)\b", re.I)),
     (dir_mod.Seniority.LEAD.value, re.compile(r"\b(lead|leiding|chef d'[ée]quipe)\b", re.I)),
     (dir_mod.Seniority.SENIOR.value, re.compile(r"\b(senior|sr\.?|ervaren|confirm[ée])\b", re.I)),
     (dir_mod.Seniority.MEDIOR.value, re.compile(r"\b(medior|mid[- ]level)\b", re.I)),
@@ -324,7 +326,14 @@ def normalise_vacancy(
         "required_skills": _skill_labels(vacancy.get("required_skills"), use_llm=use_llm),
         "desirable_skills": _skill_labels(vacancy.get("desirable_skills"), use_llm=use_llm),
         "location": vacancy.get("location"),
-        "country": (vacancy.get("country") or (company or {}).get("country") or None),
+        # The advert's own town outranks the employer's country: a Bordeaux post
+        # at a firm that mostly hires in Belgium is not a Belgian one.
+        "country": (
+            vacancy.get("country")
+            or country_from_location(vacancy.get("location"))
+            or (company or {}).get("country")
+            or None
+        ),
         "latitude": vacancy.get("latitude"),
         "longitude": vacancy.get("longitude"),
         "work_arrangement": vacancy.get("work_arrangement") or arrangement,

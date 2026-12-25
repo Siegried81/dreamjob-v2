@@ -56,9 +56,11 @@ from dreamjob.adapters.vacancy_source import (
 from dreamjob.config import get_settings
 from dreamjob.db.connection import from_json, utcnow
 from dreamjob.db.repositories import campaigns as repo
+from dreamjob.db.repositories import knowledge as kb_repo
 from dreamjob.llm.client import BudgetExhausted, LLMClient, LLMError, redact
 from dreamjob.pipeline import declines, discovery, knowledge_base, top_employers
 from dreamjob.pipeline.declines import NoUsableSources
+from dreamjob.pipeline.dedup import normalise_company_name, normalise_domain
 
 log = logging.getLogger(__name__)
 
@@ -1255,6 +1257,38 @@ def _home_url(company: dict) -> str:
     return careers if careers.startswith("http") else ""
 
 
+def named_companies(directives: dict | None) -> list[dict]:
+    """The companies the job seeker named, each with its stored identity (FR-143).
+
+    The directives hold a name and at most a domain or a board.  Without the
+    stored id, the same company would count twice under the company cap and its
+    stored board would not be recognised as one the job seeker asked for.
+    """
+    company_type = from_json((directives or {}).get("company_type"), {}) or {}
+    named = company_type.get("include_companies") if isinstance(company_type, dict) else None
+    out: list[dict] = []
+    for company in named or []:
+        if not (isinstance(company, dict) and company.get("name")):
+            continue
+        row = {k: company.get(k) for k in ("name", "domain", "legal_id", "ats_vendor", "ats_slug")}
+        boards = discovery.company_boards([row])
+        domain = normalise_domain(row["domain"])
+        if boards:
+            # A board URL given as the domain names the ATS host, not the company.
+            stored = kb_repo.company_by_ats_board(boards[0]["ats_vendor"], boards[0]["slug"])
+        else:
+            stored = kb_repo.company_by_domain(domain) if domain else None
+        if stored is None:
+            same = kb_repo.companies_by_normalised_name(normalise_company_name(row["name"]))
+            stored = same[0] if len(same) == 1 else {}
+        row["id"] = stored.get("id")
+        if not boards:
+            row["ats_vendor"], row["ats_slug"] = stored.get("ats_vendor"), stored.get("ats_slug")
+        row["domain"] = row["domain"] or stored.get("domain")
+        out.append({**row, "named": True})
+    return out
+
+
 def _collection_targets(
     inputs: dict, directives: dict, countries: list[str] | None = None
 ) -> list[dict]:
@@ -1288,20 +1322,9 @@ def _collection_targets(
         seen.add(key)
         out.append(company)
 
-    company_type = from_json(directives.get("company_type"), {}) or {}
-    if isinstance(company_type, dict):
-        for named in company_type.get("include_companies") or []:
-            if isinstance(named, dict) and named.get("name"):
-                # A company the seeker named explicitly is always in scope.
-                add(
-                    {
-                        "name": named.get("name"),
-                        "domain": named.get("domain"),
-                        "legal_id": named.get("legal_id"),
-                        "ats_vendor": named.get("ats_vendor"),
-                        "ats_slug": named.get("ats_slug"),
-                    }
-                )
+    # A company the seeker named explicitly is always in scope.
+    for named in named_companies(directives):
+        add(named)
 
     in_scope = {c.upper() for c in (countries or []) if c}
     for row in inputs.get("companies_in_scope") or []:
@@ -1463,12 +1486,17 @@ def generate_plan(
     if countries:
         inputs["companies_in_scope"] = repo.companies_in_scope(countries=countries)
     companies = _collection_targets(inputs, directives, countries)
+    # Named companies first, then whoever already hires in the target
+    # countries: an adapter plans the inventory in the order it is given.
+    adverts = repo.adverts_by_company(countries)
+    companies.sort(key=lambda c: (not c.get("named"), -adverts.get(str(c.get("id")), 0)))
     found = discovery.discover(
         selected=selection.selected,
         companies=companies,
         countries=countries,
         caps=caps,
         adapter_for=adapter_for,
+        local_adverts=adverts,
     )
     plan_directives = _adapter_directives(public_directives, keywords, locations, countries)
     plan_caps = _adapter_caps(
