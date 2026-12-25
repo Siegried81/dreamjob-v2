@@ -16,7 +16,7 @@ Specification v0.3.
 Dream Job started as [stepvda/dreamjob](https://github.com/stepvda/dreamjob).
 This repository is my own continuation, started from one snapshot (commit
 `422d760`, 2026-10-06), so its history begins there. The snapshot carried 2,193
-of the 2,742 tests the CI command runs today.
+of the 2,793 tests the CI command runs today.
 
 ## What I built here
 
@@ -101,14 +101,14 @@ unit tests refuse every host but loopback. A Playwright e2e harness lives under
 
 ## Key numbers
 
-2,718 of 2,742 tests pass offline, 24 skipped, none failing (15 need the
-gitignored personal export and CV, 9 skip until `frontend/dist` is built).
-The run takes 9 to 15 minutes, depending on the machine. 251 Python modules (130,872 lines), 147 JS
-modules (45,058 lines), 162 test files (74,726 lines), 23 routers and 364 API
-paths, 101 tables, 158 indexes, 47 migrations, 36 source adapters (30 enabled),
-24 versioned prompt templates, 21 help screens and 142 glossary terms. 156 of 157
-specification requirements are cited in the source (103/104 Must, 44/44 Should,
-9/9 Could); the one missing is the DPIA itself.
+2,769 of 2,793 tests pass offline, 24 skipped, none failing (15 need the
+gitignored personal export and CV, 9 skip until `frontend/dist` is built). The
+run takes 9 to 15 minutes, depending on the machine. 251 Python modules (131,019
+lines), 147 JS modules (45,058 lines), 162 test files (74,983 lines), 23 routers
+and 364 API paths, 101 tables, 158 indexes, 47 migrations, 36 source adapters
+(30 enabled), 24 versioned prompt templates, 21 help screens and 142 glossary
+terms. 156 of 157 specification requirements are cited in the source (103/104
+Must, 44/44 Should, 9/9 Could); the one missing is the DPIA itself.
 
 ## Known limitations
 

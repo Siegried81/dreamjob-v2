@@ -93,9 +93,10 @@ import json
 import logging
 import sys
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from itertools import islice
 from typing import Any
 from urllib.parse import urlparse
 
@@ -512,6 +513,9 @@ class CollectionStats:
     visited: set[str] = field(default_factory=set)
     #: Planned companies that ``max_companies`` keeps a place for.
     held: set[str] = field(default_factory=set)
+    #: Other names of one company (its id, domain or board), each mapped to the
+    #: key it is counted under: a company gets its id only once it is stored.
+    same_company: dict[str, str] = field(default_factory=dict)
     #: ``max_companies`` kept at least one per-company source from running.
     company_cap_hit: bool = False
     #: FR-186: pages charged per collection stage, which is what a stage's
@@ -553,6 +557,22 @@ class CollectionStats:
             "pages_by_stage": {str(k): v for k, v in self.pages_by_stage.items()},
         }
 
+    def checkpoint(self) -> dict:
+        """What a resumed run needs: the totals, and which companies were opened.
+
+        A count alone cannot enforce the company cap on the next attempt.
+        """
+        return {
+            **self.to_dict(),
+            "visited": sorted(self.visited),
+            "same_company": self.same_company,
+        }
+
+    def company_of(self, unit: _Unit) -> str | None:
+        """The key ``unit``'s company is counted under, or ``None`` for a search."""
+        key = unit.visits
+        return self.same_company.get(key, key) if key else None
+
     def restore(self, saved: dict | None) -> None:
         """Continue an interrupted run's counters instead of restarting them.
 
@@ -569,6 +589,8 @@ class CollectionStats:
             value = saved.get(name)
             if isinstance(value, (int, float)):
                 setattr(self, name, int(value))
+        self.visited.update(saved.get("visited") or ())
+        self.same_company.update(saved.get("same_company") or {})
         by_adapter = saved.get("by_adapter")
         if isinstance(by_adapter, dict):
             for key, counts in by_adapter.items():
@@ -629,7 +651,7 @@ def _company_cap_blocks(unit: _Unit, stats: CollectionStats, caps: Caps) -> bool
     company already visited stays open, so its website, news and board count
     once.  The others also leave room for the companies in ``stats.held``.
     """
-    target = unit.visits
+    target = stats.company_of(unit)
     taken = stats.visited if target in stats.held else stats.visited | stats.held
     unit.company_capped = (
         target is not None and target not in stats.visited and len(taken) >= caps.max_companies
@@ -862,8 +884,9 @@ class ItemOutcome:
             return "rejected"
         if self.parsed or self.normalised:
             return "normalised_nothing"
-        if self.stated_empty:
-            # The source answered, and said it holds nothing for this query.
+        if self.stated_empty and self.extraction_rate is None:
+            # The source answered, and said it holds nothing for this query.  On
+            # every page: an empty page two does not excuse an unreadable page one.
             # A partitioned sweep asks narrow questions on purpose and some have
             # no answer; reporting those as breakages made 9 of 54 EURES
             # partitions read as "the source layout has probably changed" while
@@ -1001,6 +1024,30 @@ def _state_message(outcome: ItemOutcome, *, holds: str = "record") -> str | None
     return "the source issued no request for this query: nothing to collect"
 
 
+def _board_key(vendor: str, slug: str) -> str:
+    """Two vendors can host the same slug for two companies."""
+    return f"{vendor}/{slug}".lower()
+
+
+def _url_board(url: Any) -> tuple[str, str] | None:
+    """The ATS board ``url`` is, or ``None`` for an ordinary website."""
+    boards = discovery.company_boards([{"domain": url}])
+    return (boards[0]["ats_vendor"], boards[0]["slug"]) if boards else None
+
+
+def _site_key(url: Any) -> str:
+    """The company a URL stands for: the tenant when it is a board, not the host."""
+    board = _url_board(url)
+    return _board_key(*board) if board else normalise_domain(url) or ""
+
+
+def _company_keys(company: dict) -> list[str]:
+    """Every key a source about ``company`` may carry, the stored id first."""
+    keys = [str(company.get("id") or ""), _site_key(company.get("domain"))]
+    keys += [_board_key(b["ats_vendor"], b["slug"]) for b in discovery.company_boards([company])]
+    return [k for k in keys if k]
+
+
 @dataclass
 class _Unit:
     """One plan item, ready to run, with its own budget and outcome."""
@@ -1045,9 +1092,12 @@ class _Unit:
         query = self.item.get("native_query")
         if self.stage <= repo.STAGE_DISCOVER or not isinstance(query, dict):
             return None
-        # A company not stored yet has no id: its site then stands for it.
-        return str(query.get("company_id") or query.get("slug")
-                   or normalise_domain(query.get("url")) or "") or None
+        # A company not stored yet has no id: its board or site stands for it.
+        if query.get("company_id"):
+            return str(query["company_id"])
+        if self.board:
+            return _board_key(*self.board)
+        return _site_key(query.get("url")) or str(query.get("slug") or "") or None
 
     @property
     def adapter_key(self) -> str:
@@ -1822,7 +1872,9 @@ async def collection_worker(ctx: JobContext) -> None:
                 )
             )
             # NFR-401: the companies an interrupted attempt opened still count.
-            stats.visited.update(u.visits for u in units if u.done and u.visits)
+            stats.visited.update(
+                key for u in units if u.done and (key := stats.company_of(u))
+            )
             if not units and declined_seen:
                 # No runnable source is a blocker, not an empty run.  A campaign
                 # that launches only to re-issue requests it has already been
@@ -1852,6 +1904,15 @@ async def collection_worker(ctx: JobContext) -> None:
             floor = max(1, caps.max_pages // max(1, len(units))) if units else 1
             harvested = False
 
+            def harvest_budget() -> int:
+                """Boards the harvest may still plan: one page each, less the
+                boards already planned that wait for their first page."""
+                waiting = sum(
+                    u.stage >= repo.STAGE_HARVEST and u.remaining > 0
+                    and not u.started and not u.company_capped for u in units
+                )
+                return max(0, caps.max_pages - stats.pages - waiting)
+
             def hold_places() -> None:
                 """Keep the company cap's free places for the companies the seeker
                 named, then those with the most adverts in the campaign's countries:
@@ -1862,13 +1923,24 @@ async def collection_worker(ctx: JobContext) -> None:
                              or repo.dominant_company_countries())
                 adverts = repo.adverts_by_company(countries)
                 companies = planning.named_companies(directives)
-                named = {c["id"] for c in companies}
-                named |= {normalise_domain(c["domain"]) for c in companies}
-                named |= {board["slug"] for board in discovery.company_boards(companies)}
-                targets = {u.visits for u in units if u.remaining > 0}
+                named: set[str] = set()
+                for company in companies:
+                    keys = _company_keys(company)
+                    if not keys:
+                        continue
+                    known = [stats.same_company.get(k, k) for k in keys]
+                    # A company already opened keeps the key it was counted under.
+                    counted = next((k for k in known if k in stats.visited), keys[0])
+                    stats.same_company.update(dict.fromkeys(keys, counted))
+                    named.add(counted)
+                targets = {stats.company_of(u) for u in units if u.remaining > 0}
                 if not harvested:
                     # Boards the harvest is about to plan need a place as well.
-                    targets |= {c["id"] for c in repo.companies_with_ats_board(limit=10_000)}
+                    targets |= {
+                        stats.same_company.get(c["id"], c["id"])
+                        for _, _, c, _ in islice(_boards_to_harvest(
+                            catalogue, egress, items, units, caps, declined_now), harvest_budget())
+                    }
                 wanted = sorted(
                     (t for t in targets - stats.visited if t and (t in named or t in adverts)),
                     key=lambda t: (t not in named, -adverts.get(t, 0), t),
@@ -1887,7 +1959,7 @@ async def collection_worker(ctx: JobContext) -> None:
                 units.extend(
                     await _expand_harvest_stage(campaign_id, catalogue, egress, items, units,
                                                 caps, admin_caps, books,
-                                                budget=max(0, caps.max_pages - stats.pages),
+                                                budget=harvest_budget(),
                                                 declined=declined_now)
                 )
                 books.progress_made()
@@ -1915,13 +1987,16 @@ async def collection_worker(ctx: JobContext) -> None:
                         if u.stage not in ran_stages and u.remaining > 0
                         and not _company_cap_blocks(u, stats, caps)
                     ]
+                    if not harvested and all(u.stage >= repo.STAGE_HARVEST for u in pending):
+                        # Also when nothing is pending: a first campaign has no
+                        # ATS source planned, because no board was known yet.
+                        total_pages = await harvest_now()
+                        books.progress(stats.pages_done, total_pages)
+                        ran_stages.discard(repo.STAGE_HARVEST)
+                        continue
                     if not pending:
                         break
                     stage = min(u.stage for u in pending)
-                    if stage >= repo.STAGE_HARVEST and not harvested:
-                        total_pages = await harvest_now()
-                        books.progress(stats.pages_done, total_pages)
-                        continue
                     ran_stages.add(stage)
                     # FR-186: the stage takes its reservation of what is left,
                     # never the whole of it.  A wave that reaches its ceiling
@@ -1943,14 +2018,15 @@ async def collection_worker(ctx: JobContext) -> None:
                         # A wave is over: whatever it accumulated is true now,
                         # not in two seconds' time.
                         books.flush()
+                    if stage < repo.STAGE_HARVEST:
+                        # It may have found boards, in a later pass too: a site
+                        # can wait for a place until the first harvest is over.
+                        harvested = False
                 if stats.stopped_by:
                     break
-                if not harvested:
-                    # No ATS source was planned - which is the normal shape of a
-                    # first campaign, when no company had a known board yet.  The
-                    # discovery stages have now run, so ask again.
-                    total_pages = await harvest_now()
-                    books.progress(stats.pages_done, total_pages)
+
+            # A place held for another company and then released closed nothing.
+            stats.company_cap_hit = any(u.company_capped and u.remaining > 0 for u in units)
 
             # The verdicts.  Two writes per plan item over the whole plan is
             # thousands of transactions in one stretch, so the pass yields:
@@ -2049,7 +2125,7 @@ async def collection_worker(ctx: JobContext) -> None:
         log.debug("WAL checkpoint after collection failed", exc_info=True)
     ctx.save_checkpoint(
         completed=completed,
-        stats=stats.to_dict(),
+        stats=stats.checkpoint(),
         ranking=ranking,
         finished_at=utcnow(),
     )
@@ -2320,7 +2396,8 @@ def _run_outcome(stats: CollectionStats) -> str:
     """What the run achieved, in one word, for the audit trail (FR-185)."""
     if stats.records and not (stats.errors or stats.stopped_by or stats.company_cap_hit):
         return "completed"
-    if stats.records:
+    if stats.records or (stats.company_cap_hit and not stats.errors):
+        # Nothing collected and nothing broken: the cap left the rest unread.
         return "partial"
     return "failed" if (stats.errors or stats.by_adapter) else "nothing_to_collect"
 
@@ -2567,6 +2644,42 @@ def _make_unit(
     )
 
 
+def _boards_to_harvest(
+    catalogue: dict[str, dict],
+    egress: EgressClient,
+    items: list[dict],
+    units: list[_Unit],
+    caps: Caps,
+    declined: dict[str, dict],
+) -> Iterator[tuple[str, dict, dict, str]]:
+    """``(adapter key, entry, company, slug)`` of each stored board not planned yet.
+
+    Shared with the company cap, which must hold places only for boards the
+    harvest will accept.
+    """
+    covered = {
+        (str(row.get("adapter_key")), str((row.get("native_query") or {}).get("slug") or "").lower())
+        for row in [*items, *(u.item for u in units)]
+    }
+    for key, entry in sorted(catalogue.items()):
+        if entry.get("source_type") != "ats" or not entry.get("enabled", 1):
+            continue
+        if key in declined:
+            # The vendor is declined, so a board discovered during the run is
+            # no more readable than the ones already planned (FR-182, IR-101).
+            continue
+        adapter = _load_adapter(key, egress)
+        vendor = str(getattr(adapter, "vendor", "") or "").lower()
+        if adapter is None or not vendor:
+            continue
+        for company in repo.companies_with_ats_board(vendor, limit=caps.max_companies):
+            slug = str(company.get("ats_slug") or "").strip()
+            if not slug or (key, slug.lower()) in covered:
+                continue
+            covered.add((key, slug.lower()))
+            yield key, entry, company, slug
+
+
 async def _expand_harvest_stage(
     campaign_id: str,
     catalogue: dict[str, dict],
@@ -2591,73 +2704,50 @@ async def _expand_harvest_stage(
     over the plan does: a run that is planning its harvest is still a run that
     can be paused (FR-185).
     """
-    covered = {
-        (str(row.get("adapter_key")), str((row.get("native_query") or {}).get("slug") or "").lower())
-        for row in [*items, *(u.item for u in units)]
-    }
     added: list[_Unit] = []
-    considered = 0
     if budget <= 0:
         return added
-    declined = declined or {}
-    for key, entry in sorted(catalogue.items()):
-        if entry.get("source_type") != "ats" or not entry.get("enabled", 1):
+    boards = _boards_to_harvest(catalogue, egress, items, units, caps, declined or {})
+    for considered, (key, entry, company, slug) in enumerate(boards, 1):
+        if not considered % PREPARE_BATCH:
+            await books.barrier()
+        row = {
+            "adapter_key": key,
+            "native_query": {
+                "slug": slug,
+                "company_id": company.get("id"),
+                "company_name": company.get("name"),
+            },
+            "rationale": (
+                f"{entry.get('display_name') or key} board of "
+                f"{company.get('name') or slug}, found by this campaign's own discovery"
+            ),
+            "caps": {"stage": repo.STAGE_HARVEST, "planned_pages": 1},
+            "estimated_pages": 1,
+            "estimated_seconds": 8,
+            "estimated_cost_eur": 0.0,
+        }
+        item = repo.get_plan_item(repo.insert_plan_item(campaign_id, row))
+        if item is None:
             continue
-        if key in declined:
-            # The vendor is declined, so a board discovered during the run is
-            # no more readable than the ones already planned (FR-182, IR-101).
+        view = _UnitEgress(egress)
+        harvest_adapter = _load_adapter(key, view)
+        if harvest_adapter is None:
             continue
-        if len(added) >= budget:
-            break
-        adapter = _load_adapter(key, egress)
-        vendor = str(getattr(adapter, "vendor", "") or "").lower()
-        if adapter is None or not vendor:
-            continue
-        for company in repo.companies_with_ats_board(vendor, limit=caps.max_companies):
-            if len(added) >= budget:
-                # One board is one page, so the run's remaining page budget is
-                # also the number of boards it can still read (FR-186).
-                break
-            slug = str(company.get("ats_slug") or "").strip()
-            if not slug or (key, slug.lower()) in covered:
-                continue
-            considered += 1
-            if not considered % PREPARE_BATCH:
-                await books.barrier()
-            covered.add((key, slug.lower()))
-            row = {
-                "adapter_key": key,
-                "native_query": {
-                    "slug": slug,
-                    "company_id": company.get("id"),
-                    "company_name": company.get("name"),
-                },
-                "rationale": (
-                    f"{entry.get('display_name') or key} board of "
-                    f"{company.get('name') or slug}, found by this campaign's own discovery"
-                ),
-                "caps": {"stage": repo.STAGE_HARVEST, "planned_pages": 1},
-                "estimated_pages": 1,
-                "estimated_seconds": 8,
-                "estimated_cost_eur": 0.0,
-            }
-            item = repo.get_plan_item(repo.insert_plan_item(campaign_id, row))
-            if item is None:
-                continue
-            view = _UnitEgress(egress)
-            harvest_adapter = _load_adapter(key, view)
-            if harvest_adapter is None:
-                continue
-            added.append(
-                _make_unit(
-                    item,
-                    harvest_adapter,
-                    view,
-                    campaign_id,
-                    pages=_pages_for(item, caps, entry.get("query_capabilities") or {}, admin_caps),
-                    stage=repo.STAGE_HARVEST,
-                )
+        added.append(
+            _make_unit(
+                item,
+                harvest_adapter,
+                view,
+                campaign_id,
+                pages=_pages_for(item, caps, entry.get("query_capabilities") or {}, admin_caps),
+                stage=repo.STAGE_HARVEST,
             )
+        )
+        if len(added) >= budget:
+            # One board is one page, so the run's remaining page budget is
+            # also the number of boards it can still read (FR-186).
+            break
     if added:
         log.info("Collection planned %d ATS board(s) discovered during this run", len(added))
     return added
@@ -2720,8 +2810,12 @@ async def _run_wave(
                     return
                 if _company_cap_blocks(unit, stats, caps):
                     continue
-                if unit.visits:
-                    stats.visited.add(unit.visits)
+                company = stats.company_of(unit)
+                if company and company not in stats.visited:
+                    stats.visited.add(company)
+                    # NFR-401: before its first request, so a crash cannot give
+                    # its place away.
+                    books.ctx.save_checkpoint(completed=completed, stats=stats.checkpoint())
                 await _run_unit(unit, min(pass_limit, unit.pages), books, stats, caps,
                                 started, completed, total_pages)
 
@@ -2931,8 +3025,16 @@ async def _drive_unit(
         # re-runs at most this page - and the writer is idempotent, so
         # re-running it costs time, not correctness.
         completed[unit.id] = unit.done
+        company = stats.company_of(unit)
+        if company and not unit.item["native_query"].get("company_id"):
+            # Its company may have been stored just now: same visit.
+            board = unit.board or _url_board(unit.item["native_query"].get("url"))
+            stored = (kb_repo.company_by_ats_board(*board) if board
+                      else kb_repo.company_by_domain(unit.visits))
+            if stored:
+                stats.same_company.setdefault(stored["id"], company)
         # NFR-401 fixes this one's cadence: after the unit of work, every time.
-        books.ctx.save_checkpoint(completed=completed, stats=stats.to_dict())
+        books.ctx.save_checkpoint(completed=completed, stats=stats.checkpoint())
         # ... and this one's is a preference, so it is coalesced (NFR-102).
         books.progress(stats.pages_done, total_pages)
         if late:

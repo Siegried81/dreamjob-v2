@@ -1169,7 +1169,13 @@ _DOMAIN_ALIASES = (
         r"artifici[ëe]le[\s-]+intelligentie|a\.i|ia|nlp|llms?)\b"), "ai"),
     (re.compile(r"\b(machine|deep)[\s-]+learning\b"), "ml"),
 )
-_FRENCH_I_HAVE_RE = re.compile(r"\bj['\u2019]ai\b")
+#: Read as SQL in an advert, but asking for PostgreSQL is not asking for any SQL.
+_SQL_PRODUCT_RE = re.compile(r"\b(my|postgre|ms|pl|t)sql\b")
+_FRENCH_I_HAVE_RE = re.compile(r"\b(?:[jnt]['\u2019]|y\s+)ai\b")
+#: Words under three letters that name no trade: grammar, "m/f/x", "Sr".
+_SHORT_FILLER_WORDS = frozenset(
+    "a an as at by in of on or to au ce de du en et la le op ou te un d f h m v w x jr sr vp".split()
+)
 
 
 def _with_aliases(text: str) -> str:
@@ -1195,6 +1201,13 @@ def _keyword_tokens(text: str) -> set[str]:
     }
 
 
+def _short_words(text: str) -> set[str]:
+    """The words too short for :func:`_keyword_tokens`: "HR", "IT", "C#", "R"."""
+    return {
+        word for word in re.findall(r"[\w+#]+", _with_aliases(text)) if len(word) < 3
+    } - _SHORT_FILLER_WORDS
+
+
 def _mentions(term: str, text: str) -> bool:
     """Is ``term``, or its plural, in ``text`` as written or under its usual name?
 
@@ -1202,12 +1215,16 @@ def _mentions(term: str, text: str) -> bool:
     up to three letters at either end must be whole: "ai" is not in "aide", nor
     "ML engineer" in "HTML engineer".
     """
-    term, text = term.lower(), text.lower()
-    words = term.split() or [term]
-    left = r"(?<!\w)" if len(words[0]) <= 3 else ""
-    right = r"s?(?!\w)" if len(words[-1]) <= 3 else ""
-    wanted = re.compile(left + re.escape(term) + right)
-    return any(wanted.search(t) for t in (_FRENCH_I_HAVE_RE.sub(" ", text), _with_aliases(text)))
+    text = _FRENCH_I_HAVE_RE.sub(" ", text.lower())
+    texts = (text, _with_aliases(text), _SQL_PRODUCT_RE.sub("sql", text))
+    for name in {term.lower().strip(), _with_aliases(term).strip()} - {""}:
+        words = name.split()
+        left = r"(?<!\w)" if len(words[0]) <= 3 else ""
+        right = r"s?(?!\w)" if len(words[-1]) <= 3 else ""
+        wanted = re.compile(left + re.escape(name) + right)
+        if any(wanted.search(t) for t in texts):
+            return True
+    return False
 
 
 def _target_keywords(titles: Sequence[str]) -> list[str]:
@@ -1273,12 +1290,14 @@ def role_relevance(
             return None
     # ...or enough of its words appear in the title...
     for wanted in titles:
-        wanted_tokens = _scope_tokens(wanted)
+        # "HR Manager" is told apart by "HR", too short to be a token.
+        short = _short_words(wanted)
+        wanted_tokens = _scope_tokens(wanted) | short
         if not wanted_tokens:
             continue
         # A generic noun alone is no match: "Electrical Engineer" is not half
         # of "AI Engineer".  A target made only of such nouns has nothing else.
-        shared = wanted_tokens & title_tokens
+        shared = wanted_tokens & (title_tokens | (short & _short_words(title_l)))
         if not shared or not (
             shared - _TITLE_GENERIC_WORDS or wanted_tokens <= _TITLE_GENERIC_WORDS
         ):
@@ -1311,6 +1330,12 @@ def role_relevance(
             words |= {word[:-1] for word in words if len(word) > 4 and word.endswith("s")}
             if len(words.intersection(keywords)) >= 2:
                 return None
+            # "machine learning" is one keyword since its alias, but still two
+            # words of evidence when the body spells it out as the target does.
+            for pattern, _ in _DOMAIN_ALIASES:
+                for found in pattern.finditer(" | ".join(titles).lower()):
+                    if len(found.group().split()) > 1 and found.group() in body:
+                        return None
 
     return "role_out_of_scope"
 

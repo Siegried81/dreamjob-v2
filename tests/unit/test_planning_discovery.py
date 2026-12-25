@@ -286,6 +286,18 @@ def test_a_named_company_is_matched_to_the_stored_one(db):
     assert named[1]["ats_slug"] == "bravo"
 
 
+def test_a_named_company_keeps_what_is_stored_about_it(db):
+    """FR-143: known by name only, its site is still read from the careers page."""
+    insert_row("company", {"normalised_name": "echo", "name": "Echo", "country": "BE",
+                           "careers_url": "https://echo.example/jobs", "collected_at": utcnow()})
+    directives = {"company_type": {"include_companies": [{"name": "Echo NV", "domain": ""}]}}
+
+    [named] = planning._collection_targets({}, directives)
+
+    assert (named["name"], named["country"]) == ("Echo NV", "BE")
+    assert planning._home_url(named) == "https://echo.example/jobs"
+
+
 def test_boards_never_enter_the_company_inventory(db, tmp_path, monkeypatch):
     """Section 2.8: a board slug is a route, not a company to look up in a register.
 

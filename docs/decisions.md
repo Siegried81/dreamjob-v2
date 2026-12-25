@@ -527,8 +527,7 @@ head office. On a copy of the 24/12 database, the plan of a Belgian campaign
 with a cap of 40 went from 1 to 26 employers that had already advertised in
 Belgium. The run holds the free places for them in that order, before each
 stage, so the websites, which are read before the ATS boards, cannot use them
-up. A named company is matched to the stored one by board, domain or name, and
-a company not stored yet counts once per website.
+up. A named company is matched to the stored one by board, domain or name.
 
 ## 2026-12-25: an empty Lever, Workday or Workable board is not a breakage
 
@@ -548,8 +547,44 @@ compared as "engineer" and any engineer passed. It also looked for "ai" inside
 longer words of the advert's body ("daily"). It now keeps "ai", "ml" and "bi",
 compares words of up to three letters whole, and no longer accepts a title on a
 generic noun alone ("engineer", "manager"). "Artificial intelligence", "GenAI",
-"IA", "NLP" and "LLM" count as AI, "machine learning" and "deep learning" as ML, and "BI engineer" as data & analytics.
+"IA", "NLP" and "LLM" count as AI, "machine learning" and "deep learning" as ML,
+and "BI engineer" as data & analytics.
+
+A search for SQL finds "MySQL" and "PostgreSQL", not the reverse. A must-have
+skill follows the same names as a title, so "NLP" is found in an advert that
+says "AI". Any other word of one or two letters in a target title counts too, so
+"HR Manager" no longer accepts a sales manager, nor "C# Developer" a PHP one.
 
 On the 2,619 Belgian vacancies stored on 25/12, for a search aimed at AI titles,
 1,112 pass instead of 1,585. A stored list changes when its campaign is
 synthesised again or cleaned up.
+
+## 2026-12-25: one company is one visit, also after a restart
+
+The company cap could count wrong in five cases, all found in review:
+
+- A restarted run forgot the companies whose sources were finished, and could
+  open that many more. The checkpoint now keeps the list, written before a
+  company's first request.
+- The same slug at two ATS vendors counted as one company. It now counts as two.
+- The website and the board of a company not stored yet counted as two. They
+  count as one when the job seeker named it, or once the run has stored it.
+- A place could be held for a board the run would never read, such as one of a
+  disabled vendor. Only boards the harvest will plan hold a place now, and
+  boards found by a site opened after the first harvest are read in the same run.
+- `company_cap_hit` stayed true after a held place was released. It now means
+  that a source was left unread. A run the cap cut short with no record and no
+  error is `partial`, not `failed`.
+
+When a source gives no country, a location naming several ("Canada, United
+States") no longer gives the advert the first one found: the employer's country
+is used. A location naming only towns, such as "Paris, Berlin", follows the same
+rule. Sources that read the country themselves still take the first country
+named; for every source, "Northern Ireland" is now the United Kingdom instead of
+Ireland, and "US" in capitals is the United States, unless the location is also
+open to Europe or to anywhere. On the 25/12 database, of the 903 adverts with a
+location and no country, 3 name several countries (all from Himalayas) and 90
+are now read as the United States.
+
+A source of several pages is `no_matches` only when every page says it is empty.
+An empty second page used to hide a first page that could not be read.

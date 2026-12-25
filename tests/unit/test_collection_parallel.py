@@ -743,7 +743,7 @@ def test_boards_that_hire_in_the_target_country_are_opened_first(db, no_network)
     seeker = _seeker()
     campaign_id = _campaign(seeker, caps={"max_pages": 100, "max_companies": 3})
     execute("UPDATE directive_set SET company_type = ?", (json.dumps(
-        {"include_companies": [{"name": "E", "ats_vendor": "tenant", "ats_slug": "e"}]}),))
+        {"include_companies": [{"name": "E", "ats_vendor": "recruitee", "ats_slug": "e"}]}),))
     _catalogue("par.pager", source_type="ats")
     _catalogue("par.tenant", source_type="ats")
     _catalogue("par.site", source_type="website")
@@ -833,3 +833,173 @@ def test_a_run_the_company_cap_cut_short_is_partial():
     assert collection._run_outcome(stats) == "completed"
     stats.company_cap_hit = True
     assert collection._run_outcome(stats) == "partial"
+    stats.records = 0
+    assert collection._run_outcome(stats) == "partial", "nothing found and nothing broken"
+    stats.errors = 1
+    assert collection._run_outcome(stats) == "failed"
+
+
+def _opened(campaign_id: str) -> int:
+    return sum(i["status"] != "planned" for i in campaign_repo.list_plan_items(campaign_id))
+
+
+def test_a_company_opened_before_a_crash_keeps_its_place(db, no_network, monkeypatch):
+    """NFR-401: neither a finished source nor a first page cut short frees a place."""
+    seeker = _seeker()
+    campaign_id = _campaign(seeker, caps={"max_pages": 100, "max_companies": 1})
+    _catalogue("par.site", source_type="website")
+    _company_item(campaign_id, "par.site", campaign_repo.STAGE_DEEPEN, company_id="a")
+    job_id = runner.create(collection.JOB_KIND, campaign_id=campaign_id, job_seeker_id=seeker)
+    ctx = JobContext(job_id=job_id, campaign_id=campaign_id, job_seeker_id=seeker, checkpoint={})
+
+    async def crash(*args, **kwargs):
+        raise RuntimeError("power cut")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(collection, "_run_unit", crash)
+        with pytest.raises(RuntimeError):
+            asyncio.run(collection.collection_worker(ctx))
+    row = query_one("SELECT checkpoint FROM job_run WHERE id = ?", (job_id,))
+    execute("UPDATE source_plan_item SET status = 'done'")
+    _company_item(campaign_id, "par.site", campaign_repo.STAGE_DEEPEN, company_id="b")
+
+    stats = _stats(_run(campaign_id, seeker, checkpoint=json.loads(row["checkpoint"])))
+
+    assert _by_company(campaign_id)["par.site", "b"]["status"] == "planned"
+    assert stats["companies_visited"] == 1
+
+
+def test_one_slug_at_two_vendors_is_two_companies(db, no_network, monkeypatch):
+    monkeypatch.setattr(_Pager, "vendor", "lever", raising=False)
+    monkeypatch.setattr(_Pager, "source_type", SourceType.ATS)
+    seeker = _seeker()
+    campaign_id = _campaign(seeker, caps={"max_pages": 100, "max_companies": 1})
+    for key in ("par.pager", "par.tenant"):
+        _catalogue(key, source_type="ats")
+        _company_item(campaign_id, key, campaign_repo.STAGE_HARVEST, slug="acme")
+
+    _run(campaign_id, seeker)
+
+    assert _opened(campaign_id) == 1
+
+
+def test_the_site_and_board_of_a_named_company_are_one_visit(db, no_network):
+    """FR-143, FR-186: it is not stored yet, so nothing but its name links the two."""
+    seeker = _seeker()
+    campaign_id = _campaign(seeker, caps={"max_pages": 100, "max_companies": 1})
+    execute("UPDATE directive_set SET company_type = ?", (json.dumps({"include_companies": [
+        {"name": "A", "domain": "a.example", "ats_vendor": "recruitee", "ats_slug": "a"}]}),))
+    _catalogue("par.site", source_type="website")
+    _catalogue("par.tenant", source_type="ats")
+    _company_item(campaign_id, "par.site", campaign_repo.STAGE_DEEPEN, url="https://a.example")
+    _company_item(campaign_id, "par.tenant", campaign_repo.STAGE_HARVEST, slug="a")
+
+    stats = _stats(_run(campaign_id, seeker))
+
+    assert _opened(campaign_id) == 2
+    assert stats["companies_visited"] == 1 and not stats["company_cap_hit"]
+
+
+def _found_by_its_site(monkeypatch) -> None:
+    """Every ``par.site`` item stores Zephyr, its website and its board."""
+    fetch = _Site.fetch
+
+    async def find(self, item):
+        if not query_one("SELECT id FROM company WHERE id = 'z'"):
+            insert_row("company", {
+                "id": "z", "name": "Zephyr Logistics NV", "normalised_name": "zephyr logistics",
+                "domain": "zephyr.example", "country": "BE", "ats_vendor": "recruitee",
+                "ats_slug": "zephyr", "collected_at": "2999-01-01"})
+        return await fetch(self, item)
+
+    monkeypatch.setattr(_Site, "fetch", find)
+
+
+@pytest.mark.parametrize(("url", "key"), [
+    ("https://zephyr.example", "zephyr.example"),
+    ("https://zephyr.recruitee.com", "recruitee/zephyr"),
+])
+def test_a_company_stored_during_the_run_is_not_counted_again(
+    db, no_network, monkeypatch, url, key
+):
+    """Its site was opened under its address; its board comes with the new id."""
+    _found_by_its_site(monkeypatch)
+    seeker = _seeker()
+    campaign_id = _campaign(seeker, caps={"max_pages": 100, "max_companies": 1})
+    _catalogue("par.site", source_type="website")
+    _catalogue("par.tenant", source_type="ats")
+    _company_item(campaign_id, "par.site", campaign_repo.STAGE_DEEPEN, url=url)
+
+    saved = []
+    save = JobContext.save_checkpoint
+    monkeypatch.setattr(JobContext, "save_checkpoint", lambda self, **kw: (
+        saved.append(json.loads(json.dumps(kw))), save(self, **kw))[1])
+    stats = _stats(_run(campaign_id, seeker))
+
+    assert _by_company(campaign_id)["par.tenant", "z"]["status"] == "done"
+    assert stats["companies_visited"] == 1
+    first_page = next(s for s in saved if s.get("completed"))
+    assert first_page["stats"]["same_company"]["z"] == key, "survives a crash"
+
+
+def test_a_board_the_harvest_refuses_holds_no_place(db, no_network):
+    """Its vendor is disabled, so the website gets the place and nothing is cut short."""
+    seeker = _seeker()
+    campaign_id = _campaign(seeker, caps={"max_pages": 100, "max_companies": 1})
+    _catalogue("par.site", source_type="website")
+    _catalogue("par.tenant", source_type="ats", enabled=0)
+    _hiring_company("local", 1, ats_vendor="recruitee", ats_slug="local")
+    _company_item(campaign_id, "par.site", campaign_repo.STAGE_DEEPEN, company_id="other")
+
+    stats = _stats(_run(campaign_id, seeker))
+
+    assert _opened(campaign_id) == 1 and not stats["company_cap_hit"]
+
+
+def test_a_board_beyond_the_page_budget_holds_no_place(db, no_network, monkeypatch):
+    """One page for two sources: the board already planned will take it."""
+    held = []
+    blocks = collection._company_cap_blocks
+    monkeypatch.setattr(collection, "_company_cap_blocks", lambda unit, stats, caps: (
+        held.append(set(stats.held)), blocks(unit, stats, caps))[1])
+    seeker = _seeker()
+    campaign_id = _campaign(seeker, caps={"max_pages": 1, "max_companies": 2})
+    _catalogue("par.tenant", source_type="ats")
+    _hiring_company("local", 1, ats_vendor="recruitee", ats_slug="local")
+    _company_item(campaign_id, "par.tenant", campaign_repo.STAGE_HARVEST,
+                  company_id="other", slug="other")
+
+    _run(campaign_id, seeker)
+
+    assert held and not any("local" in places for places in held)
+    assert ("par.tenant", "local") not in _by_company(campaign_id)
+
+
+def test_a_site_opened_after_the_harvest_still_has_its_board_read(db, no_network, monkeypatch):
+    """The place held for a board is released when the harvest cannot plan it."""
+    _found_by_its_site(monkeypatch)
+    expand, calls = collection._expand_harvest_stage, []
+
+    async def first_plans_nothing(*args, **kwargs):
+        calls.append(1)
+        return await expand(*args, **{**kwargs, "budget": 0} if len(calls) == 1 else kwargs)
+
+    monkeypatch.setattr(collection, "_expand_harvest_stage", first_plans_nothing)
+    seeker = _seeker()
+    campaign_id = _campaign(seeker, caps={"max_pages": 100, "max_companies": 1})
+    _catalogue("par.site", source_type="website")
+    _catalogue("par.tenant", source_type="ats")
+    _hiring_company("local", 1, ats_vendor="recruitee", ats_slug="local")
+    _company_item(campaign_id, "par.site", campaign_repo.STAGE_DEEPEN,
+                  url="https://zephyr.example")
+
+    _run(campaign_id, seeker)
+
+    assert _by_company(campaign_id)["par.tenant", "z"]["status"] == "done"
+
+
+def test_an_empty_second_page_does_not_excuse_an_unreadable_first():
+    outcome = collection.ItemOutcome(pages=2, stated_empty=1)
+    assert outcome.state() == "extracted_nothing"
+    outcome.stated_empty = 2
+    assert outcome.state() == "no_matches"

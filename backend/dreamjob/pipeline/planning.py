@@ -1270,22 +1270,24 @@ def named_companies(directives: dict | None) -> list[dict]:
     for company in named or []:
         if not (isinstance(company, dict) and company.get("name")):
             continue
-        row = {k: company.get(k) for k in ("name", "domain", "legal_id", "ats_vendor", "ats_slug")}
-        boards = discovery.company_boards([row])
-        domain = normalise_domain(row["domain"])
+        given = {k: company[k] for k in ("name", "domain", "legal_id", "ats_vendor", "ats_slug")
+                 if company.get(k)}
+        boards = discovery.company_boards([given])
+        domain = normalise_domain(given.get("domain"))
         if boards:
             # A board URL given as the domain names the ATS host, not the company.
             stored = kb_repo.company_by_ats_board(boards[0]["ats_vendor"], boards[0]["slug"])
         else:
             stored = kb_repo.company_by_domain(domain) if domain else None
         if stored is None:
-            same = kb_repo.companies_by_normalised_name(normalise_company_name(row["name"]))
+            same = kb_repo.companies_by_normalised_name(normalise_company_name(given["name"]))
             stored = same[0] if len(same) == 1 else {}
-        row["id"] = stored.get("id")
-        if not boards:
-            row["ats_vendor"], row["ats_slug"] = stored.get("ats_vendor"), stored.get("ats_slug")
-        row["domain"] = row["domain"] or stored.get("domain")
-        out.append({**row, "named": True})
+        if boards:
+            # Never half of the seeker's board and half of the stored one.
+            given |= {"ats_vendor": boards[0]["ats_vendor"], "ats_slug": boards[0]["slug"]}
+        # What the seeker gave wins; the rest of the stored row (careers page,
+        # country, register ids) is what the website and register sources read.
+        out.append({"id": None, **stored, **given, "named": True})
     return out
 
 
