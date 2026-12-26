@@ -439,6 +439,23 @@ export function SeekerOnlyPanel({
   )
 }
 
+/** Which parts the reviewing model read, in words (FR-322). */
+function judgeLine(report) {
+  // A report without `judged` dates from when the model was given the CV only.
+  const read = report.judged || (report.judge_ran ? ['cv'] : [])
+  const name = { cv: 'CV', email: 'e-mail' }
+  const unread = Object.keys(name).filter((p) => report.parts?.includes(p) && !read.includes(p))
+  const kept = (report.findings || []).some(
+    (f) => f.signal === 'llm_judge' && !read.includes(f.locus),
+  )
+  const list = (parts) => parts.map((p) => name[p] || p).join(' and the ')
+  const line = read.length
+    ? `a reviewing model read the ${list(read)} as a second signal` +
+      (unread.length ? `, but not all of the ${list(unread)}` : '')
+    : 'no complete reading by a reviewing model'
+  return kept ? `${line}; its doubts are kept` : line
+}
+
 /* --- The checks (FR-322, NFR-206) ----------------------------------------- */
 
 /**
@@ -506,13 +523,7 @@ export function ChecksPanel({ pkg, onRecheck, busy }) {
         <span>· {summary.high ?? 0} blocking</span>
         <span>· {summary.medium ?? 0} to look at</span>
         <span>· {summary.low ?? 0} minor</span>
-        {report.judge_ran ? (
-          <span>· a reviewing model read it as a second signal</span>
-        ) : findings.some((f) => f.signal === 'llm_judge') ? (
-          <span>· a reviewing model has not read all of the current text; its earlier doubts are kept</span>
-        ) : (
-          <span>· deterministic checks only</span>
-        )}
+        <span>· {judgeLine(report)}</span>
         {report.judge_error && <Badge tone="warn">judge: {report.judge_error}</Badge>}
       </div>
 

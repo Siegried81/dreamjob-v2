@@ -39,6 +39,7 @@ import asyncio
 import importlib
 import inspect
 import logging
+from collections.abc import Collection
 from pathlib import Path
 from typing import Any, Literal
 
@@ -185,16 +186,18 @@ def _exists(path: Any) -> bool:
     return bool(path) and Path(str(path)).is_file()
 
 
-def _state(row: dict[str, Any], dry_run_packages: set[str]) -> str:
+def _state(
+    row: dict[str, Any], dry_run_packages: set[str], writing: Collection[str] = ()
+) -> str:
     """Where this row has got to.
 
     ``dry_run`` sits between ``approved`` and ``sent`` on purpose: a message
     that was assembled and withheld is further along than one that is merely
     approved, and it is emphatically not sent.  ``generating`` comes first: the
     row exists before its documents do, and it is not a draft until they are
-    written.
+    written.  ``writing`` is what was being written before the row was read.
     """
-    if package_module.is_generating(row["opportunity_id"]):
+    if row["opportunity_id"] in writing or package_module.is_generating(row["opportunity_id"]):
         return "generating"
     package_status = row.get("package_status")
     if not row.get("package_id"):
@@ -374,6 +377,7 @@ def browse(
             f"known filters are {', '.join(sorted(apply_repo.FILTERS))}",
         )
 
+    writing = package_module.being_written()
     rows = apply_repo.list_jobs(
         seeker.id,
         campaign_id=campaign_id,
@@ -391,7 +395,7 @@ def browse(
     for row in rows:
         record = dict(row)
         dispatch = prepared.get(row.get("package_id") or "")
-        record["state"] = _state(row, set(prepared))
+        record["state"] = _state(row, set(prepared), writing)
         record["dry_run"] = None if dispatch is None else {
             "dispatch_id": dispatch["id"],
             "prepared_at": dispatch.get("created_at"),
@@ -617,6 +621,7 @@ async def generate_packages(
 
     async def worker(ctx: JobContext) -> Any:
         done = int((ctx.checkpoint or {}).get("done") or 0)
+        left: list[dict[str, Any]] = list((ctx.checkpoint or {}).get("results") or [])
         for index, opportunity_id in enumerate(ids):
             if index < done:
                 continue
@@ -628,11 +633,12 @@ async def generate_packages(
                     _generate_one, seeker.id, opportunity_id, options, actor=seeker.email
                 )
             except package_module.GenerationInProgress:
-                pass  # Another run is writing it; that is not a failure of this one.
+                # Not a failure of this run, but it wrote nothing here either.
+                left.append({"opportunity_id": opportunity_id, "status": "in_progress"})
             except Exception as exc:  # noqa: BLE001 - one failure must not stop the batch
                 ctx.record_error(f"{opportunity_id}: {exc}")
             ctx.progress(index + 1, len(ids), defer=True)
-            ctx.save_checkpoint(done=index + 1)
+            ctx.save_checkpoint(done=index + 1, results=left)
             yield opportunity_id
 
     await runner.start(job_id, worker)
@@ -762,9 +768,10 @@ def get_application(
 ) -> dict[str, Any]:
     """Everything about one application: the e-mail, the documents, the checks."""
     _owned_opportunity(opportunity_id, seeker.id)
+    writing = package_module.being_written()
     package = _owned_package(opportunity_id, seeker.id)
     row = apply_repo.job(seeker.id, opportunity_id) or {}
-    view = package_module.preview(package)
+    view = package_module.preview(package, writing)
 
     # Oldest first out of the repository, so the last row is the current one.
     dispatches = dispatch_repo.dispatches_for_package(package["id"], seeker.id)
@@ -849,6 +856,7 @@ def get_application(
                 "dispatched_at": (latest or {}).get("sent_at"),
             },
             {package["id"]} if prepared else set(),
+            writing,
         ),
         "dispatch": latest,
         "dry_run": None if prepared is None else {

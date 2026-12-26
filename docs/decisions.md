@@ -673,6 +673,8 @@ under its id. For a few minutes the Apply Browser showed that empty row as a
 twice. A row being written now has its own state, `generating`. A second run
 skips it, and approving, editing, re-templating, discarding, deleting and
 sending are refused until the run ends, since its last write would undo them.
+It works both ways: while one of those actions runs on a package, a generation
+cannot start on it. A batch reports the packages it left alone for that reason.
 
 The list of what is being written lives in memory: a killed process leaves
 nothing locked. It covers one server process, which is how the app runs. With
@@ -703,4 +705,17 @@ Saving an edit checks again without a model, so the doubts on sentences that did
 not change are kept until the next full check.
 
 `judge_ran` is now true only when both parts were read. Packages checked before
-keep their report until the checks are run again.
+keep their report until the checks are run again. The model is given the first
+12,000 characters of an e-mail, and a longer one does not count as read. The
+report lists the parts read in full under `judged`, and the screen names them.
+
+## 2026-12-26: a queued message is checked again when it leaves
+
+A message refused by the send window waits in the queue, sometimes overnight.
+When its time came, only the sending limits were checked again, so a package
+whose approval had been withdrawn, or whose check had failed since, still went
+out. The queue now applies the same content checks as a direct send, and marks
+the message "failed" with the reason. It does the same when the contact's address
+has changed since, because the limits were checked for the old one. A package
+being written stays queued. Follow-ups skip the content checks: their
+application has already gone out.

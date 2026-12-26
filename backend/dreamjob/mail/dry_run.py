@@ -59,6 +59,7 @@ from typing import Any
 
 from dreamjob.config import get_settings
 from dreamjob.db.repositories import dispatch as repo
+from dreamjob.documents.package import GenerationInProgress, holding
 from dreamjob.mail import base as mail_base
 from dreamjob.mail import composer
 from dreamjob.mail.base import (
@@ -68,6 +69,7 @@ from dreamjob.mail.base import (
 )
 from dreamjob.mail.dispatcher import (
     SendRefused,
+    assert_content_sendable,
     check_send_allowed,
     resolve_backend,
     send_package,
@@ -327,15 +329,19 @@ def send_one(
             now=now,
             require_approval=require_approval,
         )
-    return _prepare_only(
-        package_id,
-        job_seeker_id,
-        approved_by=approved_by,
-        backend_key=backend_key,
-        ignore_window=ignore_window,
-        now=now,
-        require_approval=require_approval,
-    )
+    try:
+        with holding(job_seeker_id, package_id):
+            return _prepare_only(
+                package_id,
+                job_seeker_id,
+                approved_by=approved_by,
+                backend_key=backend_key,
+                ignore_window=ignore_window,
+                now=now,
+                require_approval=require_approval,
+            )
+    except GenerationInProgress as exc:
+        raise SendRefused(str(exc)) from exc
 
 
 def _retire_dry_runs(package_id: str, job_seeker_id: str) -> int:
@@ -383,29 +389,8 @@ def _prepare_only(
     package = repo.package_for_dispatch(package_id, job_seeker_id)
     if package is None:
         raise SendRefused("No such application package for this job seeker.")
-    # FR-324: a person approves generated material before it is dispatched.
-    if require_approval and package.get("status") != "approved":
-        raise SendRefused(
-            f"Package {package_id} is {package.get('status')!r}. FR-324 requires the job seeker "
-            "to approve generated material before it is sent."
-        )
-    # FR-322: a CV that failed the factual-consistency gate is never assembled
-    # unless the job seeker approved it with a recorded override (FR-324,
-    # migration 146).  That decision is on the row, so it survives to here.
-    if package.get("consistency_status") == "fail" and not (
-        package.get("consistency_override") or ""
-    ).strip():
-        raise SendRefused(
-            "The factual-consistency check on this CV failed (FR-322); fix or regenerate it, "
-            "or approve it with a recorded override, before sending."
-        )
-    # NFR-206: the leak scan has no override, and a failure recorded after
-    # approval still blocks the assembly.
-    if package.get("leak_scan_status") == "fail":
-        raise SendRefused(
-            "The confidentiality check on this CV failed (NFR-206); regenerate it before "
-            "sending. This check cannot be overridden."
-        )
+    # FR-324, FR-322, NFR-206: the rehearsal refuses what the real send refuses.
+    assert_content_sendable(package, require_approval=require_approval)
     # A previous *dry run* must not look like a send: only a dispatch that
     # actually left counts as "already dispatched", so the job seeker can
     # rebuild and re-inspect the same package as often as they like.

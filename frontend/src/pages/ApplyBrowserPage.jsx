@@ -45,7 +45,7 @@ import PackageDetail from '../components/package/PackageDetail'
 import { BulkApprovalModal, SendAllModal } from '../components/package/Modals'
 import { SendGuardBanner, SendNowProvider } from '../components/package/Send'
 import applyApi from './apply/api'
-import { documentName, isSendable, needsGenerating, photoBlocked } from '../components/package/shared'
+import { documentName, isSendable, needsGenerating, photoBlocked, unwritten } from '../components/package/shared'
 
 const PAGE_SIZE = 50
 /** The backend budgets 45 seconds per package when it estimates a batch. */
@@ -165,10 +165,8 @@ export default function ApplyBrowserPage() {
             )
           } else {
             setGen((g) => (g?.jobId === gen.jobId ? null : g))
-            if (job.errors > 0)
-              setActionError(
-                new Error(`${job.errors} of ${job.total} could not be written. ${job.last_error || ''}`),
-              )
+            const problem = unwritten(job)
+            if (problem) setActionError(new Error(problem))
           }
         } catch (error) {
           // The batch goes on without this screen; stop watching and say why.

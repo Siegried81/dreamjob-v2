@@ -921,6 +921,30 @@ def test_a_misquote_by_the_judge_is_dropped() -> None:
     assert report.status == "pass"
 
 
+def test_an_email_too_long_for_the_judge_is_not_called_read() -> None:
+    """Its end was never sent, so a doubt found there earlier must not be cleared."""
+    from dreamjob.documents.consistency import JUDGE_LIMIT
+
+    llm = _Judge()
+    report = _judged_report(llm, "Subject\n" + "word " * (JUDGE_LIMIT // 5))
+    assert len(llm.sent["email"]["email"]) == JUDGE_LIMIT
+    assert (report.judge_ran, report.as_dict()["judged"]) == (False, ["cv"])
+    assert "only the first" in report.judge_error
+
+
+def test_a_long_quote_is_kept_whole() -> None:
+    """Shortened, it would still match after the end of the sentence was corrected."""
+    from dreamjob.documents.consistency import quoted_in
+
+    quote = "I worked " + "for many clients " * 25 + "in banking"
+    report = _judged_report(
+        _Judge(email=[{"quote": quote, "severity": "medium"}]), f"Subject\n{quote}."
+    )
+    claim = next(f.claim for f in report.findings if f.signal == "llm_judge")
+    assert claim == quote
+    assert not quoted_in(claim, quote.replace("in banking", "in insurance"))
+
+
 def test_a_judge_that_read_only_half_says_so() -> None:
     from dreamjob.llm.client import LLMError
 

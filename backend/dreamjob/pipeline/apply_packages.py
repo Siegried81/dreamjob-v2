@@ -1005,6 +1005,8 @@ runner.register_worker(JOB_KIND, _resume_worker)
 
 def progress(job_id: str) -> dict[str, Any] | None:
     """Everything the progress bar needs (NFR-502): done, left, cost, errors."""
+    # Before the row: a job ending in between must not look stopped halfway.
+    running = runner.is_running(job_id)
     row = runner.status(job_id)
     if row is None:
         return None
@@ -1022,7 +1024,7 @@ def progress(job_id: str) -> dict[str, Any] | None:
         "job_id": job_id,
         "kind": row.get("kind"),
         "status": row.get("status"),
-        "running": runner.is_running(job_id),
+        "running": running,
         "done": done,
         "total": total,
         "remaining": max(total - done, 0),
@@ -1220,65 +1222,69 @@ def send_package(job_seeker_id: str, package_id: str, *, actor: str) -> dict[str
     the actual network call - is reached only when :func:`send_guard` says both
     switches are on.
     """
-    package = repo.get_package(package_id, job_seeker_id)
-    if package is None:
-        raise GenerationError(f"No application package {package_id} for this job seeker")
-
-    guard = send_guard()
-    result: dict[str, Any] = {
-        "package_id": package_id,
-        "opportunity_id": package.get("opportunity_id"),
-        "company": package.get("company_name"),
-        "recipient": package.get("contact_email"),
-        "sent": False,
-        "dry_run": guard.dry_run,
-    }
-    # NFR-302: an objection that arrived after approval - or after the package
-    # was built - blocks here, before the dry run can write the message.
-    objected = _package_objection(package)
-    if objected:
-        result["refused"] = objected
-        result["blockers"] = package_module.approval_blockers(package)
-        return result
-    if package.get("status") != "approved":
-        # FR-324: nothing is sent that the job seeker has not approved.
-        result["refused"] = (
-            f"The package is {package.get('status')!r}; FR-324 requires approval before dispatch."
-        )
-        result["blockers"] = package_module.approval_blockers(package)
-        return result
-
-    if guard.dry_run:
-        result["message"] = render_email(job_seeker_id, package_id)
-        result["reasons"] = guard.reasons
-        result["guard"] = guard.as_dict()
-        repo.record_audit(
-            job_seeker_id,
-            "apply.send.dry_run",
-            actor=actor,
-            entity_id=package_id,
-            detail={
-                "recipient": package.get("contact_email"),
-                "subject": package.get("email_subject"),
-                "message": result["message"],
-                "reasons": guard.reasons,
-            },
-        )
-        log.info(
-            "Dry run: package %s prepared, not sent (%s)",
-            package_id,
-            "; ".join(guard.reasons),
-        )
-        return result
-
-    # Past the guard, and only past it.
-    assert_send_allowed()
+    from dreamjob.mail.dispatcher import (  # noqa: PLC0415
+        SendRefused,
+        assert_content_sendable,
+    )
     from dreamjob.mail.dispatcher import send_package as dispatch_send  # noqa: PLC0415
 
-    dispatch = dispatch_send(package_id, job_seeker_id, approved_by=actor)
-    result["dispatch"] = dispatch
-    result["sent"] = dispatch.get("status") == "sent"
-    return result
+    with package_module.holding(job_seeker_id, package_id) as package:
+        if package is None:
+            raise GenerationError(f"No application package {package_id} for this job seeker")
+
+        guard = send_guard()
+        result: dict[str, Any] = {
+            "package_id": package_id,
+            "opportunity_id": package.get("opportunity_id"),
+            "company": package.get("company_name"),
+            "recipient": package.get("contact_email"),
+            "sent": False,
+            "dry_run": guard.dry_run,
+        }
+        # NFR-302: an objection that arrived after approval - or after the package
+        # was built - blocks here, before the dry run can write the message.
+        objected = _package_objection(package)
+        if objected:
+            result["refused"] = objected
+            result["blockers"] = package_module.approval_blockers(package)
+            return result
+        try:
+            assert_content_sendable(package)
+        except SendRefused as exc:
+            # FR-324, FR-322, NFR-206: what the real send refuses is not rehearsed.
+            result["refused"] = str(exc)
+            result["blockers"] = package_module.approval_blockers(package)
+            return result
+
+        if guard.dry_run:
+            result["message"] = render_email(job_seeker_id, package_id)
+            result["reasons"] = guard.reasons
+            result["guard"] = guard.as_dict()
+            repo.record_audit(
+                job_seeker_id,
+                "apply.send.dry_run",
+                actor=actor,
+                entity_id=package_id,
+                detail={
+                    "recipient": package.get("contact_email"),
+                    "subject": package.get("email_subject"),
+                    "message": result["message"],
+                    "reasons": guard.reasons,
+                },
+            )
+            log.info(
+                "Dry run: package %s prepared, not sent (%s)",
+                package_id,
+                "; ".join(guard.reasons),
+            )
+            return result
+
+        # Past the guard, and only past it.
+        assert_send_allowed()
+        dispatch = dispatch_send(package_id, job_seeker_id, approved_by=actor)
+        result["dispatch"] = dispatch
+        result["sent"] = dispatch.get("status") == "sent"
+        return result
 
 
 def send_all(job_seeker_id: str, package_ids: list[str], *, actor: str) -> dict[str, Any]:

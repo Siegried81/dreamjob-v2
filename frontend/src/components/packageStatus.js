@@ -105,7 +105,9 @@ export function isSpeculative(pkg) {
 
 /**
  * Whether "generate what is missing" should take this row. A run cut short by a
- * restart leaves a draft without all four; the server completes it.
+ * restart leaves a draft without all four; the server completes it. A check that
+ * has not run is no reason: a new CV template leaves that too, and writing the
+ * package again would lose the edits. "Re-run the checks" settles it.
  */
 export function needsGenerating(row) {
   if (row.state === 'generating') return false
@@ -114,6 +116,25 @@ export function needsGenerating(row) {
     row.state === 'draft' &&
     !(row.has_cv && row.has_briefing && row.has_motivation && row.has_email)
   )
+}
+
+/**
+ * What a finished batch did not do, or null when it wrote everything. `job` is
+ * the answer of `/apply/packages/jobs/{id}`.
+ */
+export function unwritten(job) {
+  const parts = []
+  if (job.errors > 0)
+    parts.push(`${job.errors} of ${job.total} could not be written. ${job.last_error || ''}`.trim())
+  const left = job.counts?.in_progress || 0
+  if (left > 0)
+    parts.push(
+      `${left} of ${job.total} left alone: another run or action was working on ${left === 1 ? 'it' : 'them'}. ` +
+        'Generate again if documents are still missing.',
+    )
+  if (job.status !== 'done' && parts.length === 0)
+    parts.push(`The batch stopped before the end (${job.status || 'unknown'}).`)
+  return parts.join(' ') || null
 }
 
 /** NFR-206: a leak, an objection or a missing document cannot be overridden. */

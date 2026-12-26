@@ -161,3 +161,125 @@ def test_a_failed_regeneration_keeps_the_package(monkeypatch: pytest.MonkeyPatch
         apply_packages.generate_package(ids["seeker"], ids["opportunity"], regenerate=True)
     row = _row(ids)
     assert (row["package_id"], row["state"]) == (first.package_id, "draft")
+
+
+def _try_to_generate(opportunity_id: str) -> str:
+    """What a generation started at this moment on another thread is told."""
+    from dreamjob.documents import package as package_module
+
+    def attempt() -> str:
+        try:
+            with package_module.generating(opportunity_id):
+                return "started"
+        except package_module.GenerationInProgress:
+            return "refused"
+
+    with ThreadPoolExecutor(1) as pool:
+        return pool.submit(attempt).result(30)
+
+
+@pytest.mark.parametrize("action", ["approve", "edit", "discard", "template", "recheck", "delete"])
+def test_a_generation_cannot_start_in_the_middle_of_an_action(
+    action: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Checked at the last write: a check made only at the start would let it in."""
+    from dreamjob.db.repositories import applications as repo
+    from dreamjob.documents import package as package_module
+    from dreamjob.pipeline import apply_packages
+
+    from tests.unit.test_documents import _client
+
+    ids = seed()
+    seeker, opportunity = ids["seeker"], ids["opportunity"]
+    package_id = apply_packages.generate_package(seeker, opportunity).package_id
+    writes = {
+        "approve": "approve_packages",
+        "discard": "discard_package",
+        "delete": "delete_package",
+    }
+    name = writes.get(action, "update_package")
+    original, told = getattr(repo, name), []
+
+    def write(*args: Any, **kwargs: Any) -> Any:
+        told.append(_try_to_generate(opportunity))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(repo, name, write)
+    if action == "approve":
+        package_module.approve(seeker, [package_id], actor="a", override_reason="read it")
+    elif action == "edit":
+        package_module.edit(seeker, package_id, {"email_body": "x"})
+    elif action == "discard":
+        package_module.discard(seeker, package_id, actor="a")
+    elif action == "template":
+        package_module.regenerate_cv_only(seeker, package_id, template="modern")
+    elif action == "recheck":
+        assert _client(seeker).post(f"/api/applications/{package_id}/consistency").is_success
+    else:
+        assert _client(seeker).delete(f"/api/applications/{package_id}").is_success
+    assert told and set(told) == {"refused"}
+    assert _try_to_generate(opportunity) == "started"
+
+
+def test_a_row_read_before_the_run_ended_is_still_being_written() -> None:
+    """The run may end between the query and the answer; the row is then unfinished."""
+    from dreamjob.db.repositories import applications as repo
+    from dreamjob.documents import package as package_module
+    from dreamjob.pipeline import apply_packages
+
+    ids = seed()
+    package_id = apply_packages.generate_package(ids["seeker"], ids["opportunity"]).package_id
+    with package_module.generating(ids["opportunity"]):
+        writing = package_module.being_written()
+        row = repo.get_package(package_id, ids["seeker"])
+    assert package_module.preview(row, writing)["generating"] is True
+    assert package_module.preview(row)["generating"] is False
+
+
+@pytest.mark.parametrize("route", ["applications", "apply"])
+def test_a_batch_says_which_packages_it_left_alone(route: str) -> None:
+    import asyncio
+    from types import SimpleNamespace
+
+    from dreamjob.api.routers import applications, apply
+    from dreamjob.documents import package as package_module
+    from dreamjob.jobs.runner import runner
+    from dreamjob.pipeline import apply_packages
+
+    ids = seed()
+    seeker = SimpleNamespace(id=ids["seeker"], email="a@example.test")
+
+    async def batch() -> str:
+        if route == "apply":
+            payload = apply.GenerateIn(opportunity_ids=[ids["opportunity"]], parts=["cv"])
+            job = await apply.generate_packages(payload, seeker)
+        else:
+            payload = applications.GenerateIn(opportunity_ids=[ids["opportunity"]] * 2)
+            job = await applications.generate(payload, seeker)
+        for _ in range(600):
+            if not runner.is_running(job["job_id"]):
+                break
+            await asyncio.sleep(0.05)
+        return job["job_id"]
+
+    with package_module.generating(ids["opportunity"]):
+        progress = apply_packages.progress(asyncio.run(batch()))
+    assert progress["errors"] == 0
+    assert progress["counts"] == {"in_progress": progress["total"]}
+
+
+def test_a_job_that_ends_during_the_poll_is_not_called_stopped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Its row still says running; the next poll reads the final one."""
+    from dreamjob.pipeline import apply_packages
+
+    ended = []
+
+    def status(job_id: str) -> dict[str, Any]:
+        ended.append(job_id)
+        return {"status": "running"}
+
+    monkeypatch.setattr(apply_packages.runner, "status", status)
+    monkeypatch.setattr(apply_packages.runner, "is_running", lambda job_id: not ended)
+    assert apply_packages.progress("job")["running"] is True

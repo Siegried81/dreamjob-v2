@@ -541,6 +541,17 @@ def test_a_package_being_written_shows_as_such_everywhere(client, world):
     assert client.get("/api/apply/browser").json()["rows"][0]["state"] == "approved"
 
 
+def test_the_dry_run_refuses_a_package_being_written(client, world):
+    """What the rehearsal prepares is what the real send would have sent."""
+    from dreamjob.documents import package as package_module
+
+    oid = world["opportunity_id"]
+    with package_module.generating(oid):
+        refused = client.post(f"/api/apply/{oid}/send", json={})
+    assert refused.status_code == 409 and "being written" in refused.json()["detail"]
+    assert client.post(f"/api/apply/{oid}/send", json={}).is_success
+
+
 def test_generation_progress_is_read_from_the_job(client, world):
     from dreamjob.db.connection import insert_row, utcnow
     from dreamjob.pipeline import apply_packages
