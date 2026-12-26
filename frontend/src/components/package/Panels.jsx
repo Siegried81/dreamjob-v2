@@ -46,6 +46,11 @@ import {
 export function EmailPanel({ pkg, editable, busy, draft, onSave, onRegenerate, advisories }) {
   const { subject, setSubject, body, setBody, instructions, setInstructions } = draft
   const assertions = pkg.generation?.email?.vacancy_assertions || []
+  // Kept off the badge: on its own, a model's doubt is for reading. It fails the
+  // check only when a figure or a name is missing from the profile.
+  const doubts = (pkg.consistency_report?.findings || []).filter(
+    (f) => f.locus === 'email' && f.signal === 'llm_judge',
+  )
   const dirty = subject !== (pkg.email_subject || '') || body !== (pkg.email_body || '')
 
   return (
@@ -81,6 +86,22 @@ export function EmailPanel({ pkg, editable, busy, draft, onSave, onRegenerate, a
             <ul style={{ margin: '6px 0 0', paddingLeft: 18 }}>
               {assertions.map((phrase, i) => (
                 <li key={i}>“{phrase}”</li>
+              ))}
+            </ul>
+          </div>
+        </div>
+      )}
+
+      {doubts.length > 0 && (
+        <div className="alert alert-warn" role="status">
+          <div>
+            <strong>Check these sentences.</strong> A reviewing model did not
+            find them in your profile:
+            <ul style={{ margin: '6px 0 0', paddingLeft: 18 }}>
+              {doubts.map((f, i) => (
+                <li key={i}>
+                  “{f.claim}” <span className="muted">{f.detail}</span>
+                </li>
               ))}
             </ul>
           </div>
@@ -487,6 +508,8 @@ export function ChecksPanel({ pkg, onRecheck, busy }) {
         <span>· {summary.low ?? 0} minor</span>
         {report.judge_ran ? (
           <span>· a reviewing model read it as a second signal</span>
+        ) : findings.some((f) => f.signal === 'llm_judge') ? (
+          <span>· a reviewing model has not read all of the current text; its earlier doubts are kept</span>
         ) : (
           <span>· deterministic checks only</span>
         )}
@@ -572,7 +595,7 @@ function FindingTable({ title, caption, rows, emptyTitle, emptyBody }) {
 
 const SIGNAL_LABEL = {
   deterministic: 'Matched against the profile',
-  judge: 'Flagged by the reviewing model',
+  llm_judge: 'Flagged by the reviewing model',
 }
 
 /* --- A generated document, previewed in place ----------------------------- */

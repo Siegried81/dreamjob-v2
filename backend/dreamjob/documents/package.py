@@ -497,6 +497,21 @@ def run_consistency(
         use_judge=llm is not None,
     )
 
+    # Saving an edit re-checks without a model, and a call can be refused.  In a
+    # part the model did not read this time, its earlier doubts stay for as long
+    # as the sentence does, or fixing a typo would clear them.
+    texts = {"cv": document.plain_text(), **extra}
+    report.findings = consistency_module.dedupe(
+        report.findings
+        + [
+            consistency_module.Finding(**f)
+            for f in (package.get("consistency_report") or {}).get("findings") or []
+            if f.get("signal") == "llm_judge"
+            and f["locus"] not in report.judged
+            and consistency_module.quoted_in(f["claim"], texts.get(f["locus"], ""))
+        ]
+    )
+
     # FR-323: an email that implies an advertised vacancy blocks dispatch.
     for phrase in (notes.get("email") or {}).get("vacancy_assertions") or []:
         report.findings.append(
@@ -618,7 +633,7 @@ def approval_blockers(package: dict[str, Any]) -> list[dict[str, Any]]:
         blockers.append(
             {
                 "kind": "consistency",
-                "detail": "Claims in the CV are not supported by the profile (FR-322, RK-03).",
+                "detail": "Claims in the documents are not supported by the profile (FR-322, RK-03).",
                 "overridable": True,
                 "findings": [
                     f for f in report.get("findings") or [] if f.get("severity") == "high"

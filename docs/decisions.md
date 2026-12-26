@@ -680,3 +680,27 @@ several, it has to become a lock in the database.
 
 A first generation that fails before any document is stored removes its row and
 its files, so the opportunity goes back to "Nothing generated".
+
+## 2026-12-26: the reviewing model reads the e-mail, and no longer the composite
+
+"Checked by a reviewing model" used to mean the CV only. The e-mail went through
+the mechanical checks, which look at figures and names, so "two production
+projects" for one production project and one proof of concept passed. The model
+now reads the e-mail in a call of its own, and its doubts are listed above the
+text. They still do not fail the check: only a figure or a name missing from the
+profile does.
+
+The profile it compares with no longer includes the composite. A model wrote the
+composite, so an error in it vouched for the same error in the CV. It was also
+almost half of the text: with it, the request passed Groq's 8,000 tokens and was
+refused, and the CV went unread as well.
+
+A doubt is dropped when the sentence it quotes is not in the document: the model
+once quoted "LangChain" where the e-mail said "LangGraph", and that failed the
+check on the model's own mistake.
+
+Saving an edit checks again without a model, so the doubts on sentences that did
+not change are kept until the next full check.
+
+`judge_ran` is now true only when both parts were read. Packages checked before
+keep their report until the checks are run again.
