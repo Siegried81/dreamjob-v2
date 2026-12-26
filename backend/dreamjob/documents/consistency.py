@@ -378,11 +378,9 @@ def profile_facts(inputs: dict[str, Any]) -> ProfileFacts:
     # FR-106: redact before folding, so a flagged field is neither checked nor
     # shipped to the judge as the untrusted ``profile`` block.  Imported here to
     # keep the module import order simple.
-    from dreamjob.documents.cv_generator import Disclosure  # noqa: PLC0415
+    from dreamjob.documents.cv_generator import open_profile  # noqa: PLC0415
 
-    sections: dict[str, Any] = Disclosure(
-        set(inputs.get("do_not_disclose") or set())
-    ).redact(version.get("sections") or {})
+    sections, skill_rows = open_profile(inputs)
     composite = inputs.get("composite") or {}
     seeker = inputs.get("seeker") or {}
 
@@ -405,7 +403,7 @@ def profile_facts(inputs: dict[str, Any]) -> ProfileFacts:
 
     for label in sections.get("top_skills") or []:
         facts.skills.add(fold(label))
-    for row in inputs.get("skills") or []:
+    for row in skill_rows:
         for key in ("normalised_label", "raw_label"):
             if row.get(key):
                 facts.skills.add(fold(row[key]))
@@ -417,7 +415,7 @@ def profile_facts(inputs: dict[str, Any]) -> ProfileFacts:
         composite_for_corpus.pop("narrative", None)
     corpus_parts = [
         text_of(sections),
-        text_of(inputs.get("skills")),
+        text_of(skill_rows),
         text_of(composite_for_corpus),
         text_of(inputs.get("evidence")),
         text_of(inputs.get("dream_job")),

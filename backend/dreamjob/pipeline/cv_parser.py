@@ -153,6 +153,21 @@ _TRAILING_RANGE_RE = re.compile(
     re.IGNORECASE,
 )
 
+#: Words that make a line a job rather than an employer, in the CV languages.
+_ROLE_RE = re.compile(
+    r"\b(manager|engineer|developer|consultant|analyst|scientist|director|officer|architect|"
+    r"specialist|lead|head|coordinator|assistant|administrator|designer|technician|trainer|"
+    r"teacher|clerk|intern|owner|founder|co-?founder|partner|president|chair(?:man|woman)?|"
+    r"volunteer|supervisor|advisor|adviser|researcher|professor|lecturer|accountant|recruiter|"
+    r"representative|secretary|programmer|tester|scrum master|ceo|cto|cfo|coo|"
+    r"ing[ée]nieur|d[ée]veloppeu(?:r|se)|direct(?:eur|rice)|responsable|chef|analyste|"
+    r"consultante|assistante|gestionnaire|formateur|formatrice|stagiaire|"
+    r"ontwikkelaar|medewerker|beheerder|adviseur|stagiair|"
+    r"entwickler(?:in)?|berater(?:in)?|leiter(?:in)?|"
+    r"ingenier[oa]|desarrollador(?:a)?|gerente|jef[ea]|consultora?)\b",
+    re.IGNORECASE,
+)
+
 _ENTRY_LIST_KEYS = (
     "certifications", "publications", "projects", "honors",
     "volunteering", "recommendations", "courses",
@@ -269,6 +284,7 @@ class _PdfLine:
     tail: str       # what follows them
     bold: bool      # any bold word at all
     top: float
+    left: float
     right: float
     first_word: float
     tabbed: bool    # a wide gap inside it: something is set at the right margin
@@ -324,6 +340,7 @@ def _page_lines(words: list[dict], page: int) -> list[_PdfLine]:
                 tail=" ".join(w["text"] for w in group[split:]),
                 bold=any(flags),
                 top=float(group[0]["top"]),
+                left=float(group[0]["x0"]),
                 right=float(group[-1]["x1"]),
                 first_word=float(group[0]["x1"]) - float(group[0]["x0"]),
                 tabbed=gap is not None,
@@ -357,6 +374,20 @@ def _is_wrapped(previous: _PdfLine, line: _PdfLine, margin: float) -> bool:
     return line.top - previous.top <= _WRAP_LEADING * previous.size
 
 
+def _is_dated_entry(bullet: _PdfLine, line: _PdfLine) -> bool:
+    """Whether a line under a bullet is the next job, not the end of the bullet.
+
+    It ends with dates, and it is not set in under the text of the bullet.
+    """
+    dated = line.tabbed or _TRAILING_RANGE_RE.search(line.text)
+    return bool(
+        dated
+        and _BULLET_RE.match(bullet.text)
+        and line.left <= bullet.left + 1.0
+        and not line.text[:1].islower()
+    )
+
+
 def _join_wrapped(lines: list[_PdfLine], page_width: float) -> list[_PdfLine]:
     """Paragraphs, not printed lines: a wrapped sentence is one piece of text."""
     # A page of short lines has no line that reaches the margin to measure it by.
@@ -364,7 +395,11 @@ def _join_wrapped(lines: list[_PdfLine], page_width: float) -> list[_PdfLine]:
     out: list[_PdfLine] = []
     last: _PdfLine | None = None    # the printed line above, for its geometry
     for line in lines:
-        if last is not None and _is_wrapped(last, line, margin):
+        if (
+            last is not None
+            and _is_wrapped(last, line, margin)
+            and not _is_dated_entry(out[-1], line)
+        ):
             whole = out[-1]
             glue = "" if re.search(r"\w-$", whole.text) else " "
             whole.text += glue + line.text
@@ -599,6 +634,23 @@ def _is_job_title(text: str, following: str) -> bool:
     )
 
 
+def _names_employer_only(title: str, line: CvLine, following: CvLine) -> bool:
+    """Whether the dated line under a job title is its employer, not another job.
+
+    "ACME CONSULTING" above "Data Analyst" has the same shape, so the words decide,
+    and only under a title in bold with the next line plain: two lines set alike are
+    two entries.
+    """
+    head, dates = _split_dates(following.text)
+    return (
+        bool(line.lead) and not line.tail and not following.lead and not following.is_bullet
+        and parse_date_range(dates or "") is not None
+        and len(_split_role(head)) == 1
+        and bool(_ROLE_RE.search(title))
+        and not _ROLE_RE.search(head)
+    )
+
+
 def _build_sections(lines: list[CvLine], doc: ParsedDocument) -> None:
     section = "summary"
     recognised: list[str] = []
@@ -645,6 +697,7 @@ def _build_sections(lines: list[CvLine], doc: ParsedDocument) -> None:
             prose = []
         unknown_title = None
 
+    title_above = False     # the entry is a title whose employer and dates come next
     for line, following in zip(lines, [*lines[1:], None], strict=True):
         if entry is None:
             styled, partly = bool(line.lead), bool(line.lead and line.tail)
@@ -671,10 +724,19 @@ def _build_sections(lines: list[CvLine], doc: ParsedDocument) -> None:
         if section == "experience":
             if line.is_bullet or continues(line):
                 bullets.append(line.text)
+            elif title_above and entry is not None:
+                employer = _read_experience_entry(line)
+                entry.update({**employer, "company": employer["title"], "title": entry["title"]})
             else:
                 close_entry()
                 entry = _read_experience_entry(line)
                 doc.sections["experience"].append(entry)
+            title_above = (
+                following is not None
+                and not bullets
+                and not (entry["company"] or entry["duration_raw"])
+                and _names_employer_only(entry["title"], line, following)
+            )
             continue
 
         if section == "education":
@@ -790,22 +852,32 @@ def _level(text: str) -> str:
     return text.upper() if len(text) == 2 else text.lower()
 
 
+_LANGUAGE_LEVEL_RE = re.compile(
+    r"([A-Za-zÀ-ſ]{3,20})\s*[:(]?\s*"
+    r"(native|bilingual|fluent|full professional|professional|working|"
+    r"elementary|basic|beginner|intermediate|advanced|mother tongue|"
+    r"moedertaal|courant|maternelle|[abc][12])\b\)?",
+    re.IGNORECASE,
+)
+
+
 def _read_language_line(line: CvLine, doc: ParsedDocument) -> None:
     text = line.text
-    pairs = re.findall(
-        r"([A-Za-zÀ-ſ]{3,20})\s*[:(]?\s*"
-        r"(native|bilingual|fluent|full professional|professional|working|"
-        r"elementary|basic|beginner|intermediate|advanced|mother tongue|"
-        r"moedertaal|courant|maternelle|[abc][12])\b\)?",
-        text,
-        re.IGNORECASE,
-    )
-    if pairs:
-        for language, proficiency in pairs:
-            doc.sections["languages"].append(
-                {"language": language.strip().title(), "proficiency": _level(proficiency)}
-            )
-        doc.confidence(f"languages.{len(doc.sections['languages']) - 1}.language", 0.85)
+    found = doc.sections["languages"]
+    if _LANGUAGE_LEVEL_RE.search(text):
+        # One space, or a level set in its own column is cut from its language.
+        for item in _split_outside_parens(re.sub(r"\s+", " ", text)):
+            pairs = _LANGUAGE_LEVEL_RE.findall(item)
+            found += [
+                {"language": language.title(), "proficiency": _level(proficiency)}
+                for language, proficiency in pairs
+            ]
+            # Beside a level, only a language name is a language: "C1, spoken daily".
+            found += [
+                {"language": name.group(0).title(), "proficiency": None}
+                for name in _SPOKEN_RE.finditer(_LANGUAGE_LEVEL_RE.sub(" ", item))
+            ]
+        doc.confidence(f"languages.{len(found) - 1}.language", 0.85)
         return
     for chunk in re.split(r"[,;/]|\s{2,}", text):
         label = chunk.strip(" .;")

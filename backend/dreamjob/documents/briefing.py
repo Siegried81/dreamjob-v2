@@ -31,6 +31,7 @@ from typing import Any
 
 from dreamjob.db.connection import utcnow
 from dreamjob.documents._llm import complete_json, opening_blob
+from dreamjob.documents.cv_generator import open_profile
 from dreamjob.documents.pdf_builder import (
     PdfBuilder,
     cover_page,
@@ -763,16 +764,19 @@ def _one_line(value: Any, limit: int = 240) -> str:
 
 
 def _profile_summary(inputs: dict) -> str:
+    """What the prompt says of the job seeker, without what FR-106 withholds."""
     composite = inputs.get("composite") or {}
-    version = inputs.get("profile_version") or {}
-    sections = version.get("sections") or {}
-    lines = [str(composite.get("narrative") or sections.get("summary") or "")]
+    sections, skill_rows = open_profile(inputs)
+    # The narrative restates the summary, so a flag on the summary covers both.
+    withheld = "summary" in (inputs.get("do_not_disclose") or set())
+    narrative = "" if withheld else composite.get("narrative")
+    lines = [str(narrative or sections.get("summary") or "")]
     for entry in (sections.get("experience") or [])[:4]:
         lines.append(
             f"- {entry.get('title', '')} at {entry.get('company', '')} "
             f"({entry.get('start', '')}-{entry.get('end') or 'present'})"
         )
-    skills = [str(s.get("normalised_label") or "") for s in (inputs.get("skills") or [])][:12]
+    skills = [str(s.get("normalised_label") or "") for s in skill_rows][:12]
     if skills:
         lines.append("Skills: " + ", ".join(skills))
     return "\n".join(line for line in lines if line.strip())[:3000]

@@ -49,6 +49,8 @@ class CampaignPatch(BaseModel):
     name: str | None = None
     token_budget: int | None = None
     caps: dict[str, int] | None = None
+    #: Scoring reads the profile pinned here, so a CV read again needs a new pin.
+    profile_version_id: str | None = None
     directive_set_id: str | None = None
     composite_profile_id: str | None = None
     dream_job_model_id: str | None = None
@@ -223,7 +225,9 @@ def update_campaign(
         values["token_budget"] = body.token_budget
     if body.caps is not None:
         values["caps"] = {**(campaign.get("caps") or planning.DEFAULT_CAPS), **body.caps}
-    for field_name in ("directive_set_id", "composite_profile_id", "dream_job_model_id"):
+    for field_name in (
+        "profile_version_id", "directive_set_id", "composite_profile_id", "dream_job_model_id"
+    ):
         value = getattr(body, field_name)
         if value:
             owned_or_404(field_name[:-3], value, seeker.id)

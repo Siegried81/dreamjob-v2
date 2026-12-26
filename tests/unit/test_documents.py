@@ -644,6 +644,109 @@ def test_one_flagged_item_of_a_list_never_reaches_the_model(tmp_path: Path, flag
     assert not any(word in sent[0] for word in ("Secret client", "Hidden.", "Swahili", "Open."))
 
 
+def test_a_flag_covers_the_field_in_the_cv_and_in_its_prompt() -> None:
+    """FR-106: with a position the flag is about one item, without it about every item."""
+    from dreamjob.documents.cv_generator import _payload, build_base_document
+
+    inputs = _inputs_with(
+        projects=[{"title": "Radar", "detail": "Hidden A."}, {"title": "Ledger", "detail": "Hidden B."}],
+        publications=[{"title": "Hidden title", "detail": "x"}],
+        languages=[{"language": "Dutch", "proficiency": "B1"}, {"language": "French", "proficiency": "C2"}],
+        top_skills=["Python", "Fortran"],
+    )
+    inputs["skills"] = [{"raw_label": "Fortran", "normalised_label": "Fortran (language)"}]
+    inputs["do_not_disclose"] = {
+        "projects.detail", "publications.0.title", "languages.0.proficiency", "top_skills.1",
+    }
+    document = build_base_document(inputs, language="en")
+    assert [p.title for p in document.projects] == ["Radar", "Ledger"]
+    assert [(x.language, x.level) for x in document.languages] == [("Dutch", None), ("French", "C2")]
+    for text in (document.plain_text(), str(_payload(document))):
+        assert not any(word in text for word in ("Hidden", "B1", "Fortran"))
+
+    inputs["do_not_disclose"] = {"projects.1.detail"}
+    details = {p.title: p.detail for p in build_base_document(inputs, language="en").projects}
+    assert details == {"Radar": "Hidden A.", "Ledger": None}
+
+
+def test_a_flagged_skill_stays_out_of_every_document(tmp_path: Path) -> None:
+    """FR-106: the normalised skills repeat the stated ones, under another name at times."""
+    from dreamjob.documents.briefing import _profile_summary
+    from dreamjob.documents.consistency import profile_facts
+    from dreamjob.documents.motivation import generate_motivation
+
+    sent: list[str] = []
+
+    class Reader:
+        def complete_json(self, task: str, system: str, user: str, **kwargs: object) -> dict:
+            sent.append(user)
+            return {}
+
+    inputs = _inputs_with(top_skills=["Python", "Fortran", "k8s"], experience=[
+        {"title": "Hidden title", "company": "Acme"},
+    ])
+    inputs["skills"] = [
+        {"raw_label": "Fortran", "normalised_label": "Fortran"},
+        {"raw_label": "kubernetes", "normalised_label": "Kubernetes"},
+        {"raw_label": "Python", "normalised_label": "Python"},
+    ]
+    inputs["do_not_disclose"] = {"top_skills.1", "top_skills.2", "experience.0.title"}
+    generate_motivation(inputs, output_dir=tmp_path, language="en", llm=Reader())
+    for text in (sent[0], _profile_summary(inputs), profile_facts(inputs).corpus):
+        assert "python" in text.lower()
+        assert not any(w in text.lower() for w in ("fortran", "kubernetes", "hidden title"))
+
+
+def test_a_locked_pdf_leaves_the_previous_pair_in_place(tmp_path: Path, monkeypatch) -> None:
+    from dreamjob.documents import templates
+
+    files = [(tmp_path / f"new{s}", tmp_path / f"cv{s}") for s in (".docx", ".pdf")]
+    for new, target in files:
+        new.write_text("new")
+        target.write_text("old")
+    move = templates.os.replace
+
+    def locked(source: Path, target: Path) -> None:
+        if Path(source).name == "cv.pdf":
+            raise PermissionError("open in a viewer")
+        move(source, target)
+
+    monkeypatch.setattr(templates.os, "replace", locked)
+    with pytest.raises(PermissionError):
+        templates._publish(files)
+    assert [target.read_text() for _new, target in files] == ["old", "old"]
+
+
+def test_a_failed_render_leaves_the_previous_cv_in_place(tmp_path: Path, monkeypatch) -> None:
+    from dreamjob.documents.cv_generator import generate_cv
+    from dreamjob.documents.templates import get_template
+
+    folder = tmp_path / "package"
+    ids = seed()
+    generate_cv(_inputs(ids), output_dir=folder, language="en")
+    before = {p.name: p.read_bytes() for p in folder.iterdir()}
+
+    def broken(cv: object, path: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(get_template(None), "render_docx", broken)
+    with pytest.raises(OSError, match="disk full"):
+        generate_cv(_inputs(ids), output_dir=folder, language="nl")
+    assert {p.name: p.read_bytes() for p in folder.iterdir()} == before
+
+
+def test_a_long_run_of_spaces_is_read_once() -> None:
+    import time
+
+    from dreamjob.documents.cv_generator import split_bullets
+
+    started = time.perf_counter()
+    split_bullets("Worked" + " " * 40_000 + "on pipelines.")
+    assert time.perf_counter() - started < 2, "the time grows with the square of the spaces"
+    assert split_bullets("Built it , see page 3.") == ["Built it."]
+    assert split_bullets("Built it (see page 3) fast") == ["Built it fast"]
+
+
 # ---------------------------------------------------------------------------
 # FR-322 / RK-03: the factual-consistency validator
 # ---------------------------------------------------------------------------

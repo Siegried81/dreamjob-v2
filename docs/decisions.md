@@ -601,7 +601,10 @@ title such as "TECHNICAL STACK & LANGUAGES" opens its section. What a CV lists a
 
 This changes what a stored score means: scores and the composite made from a
 profile read before this date rest on the old reading. The profile has to be read
-again, then the opportunities scored again.
+again, the composite made again, then the opportunities scored again. A campaign
+is scored on the profile version it pins, so an existing one has to be moved to
+the new version and composite first (`PATCH /api/campaigns/{id}`), or a new
+campaign started. Rescoring alone would repeat the old scores.
 
 The generated CV is cut to two pages. The projects closest to the opening come
 first, counted by shared words, or in the order the model gives. Bullets after
@@ -642,4 +645,12 @@ what the model received: the redaction looked it up as "projects[0]", or without
 its position. A flag on a field such as "contact.address" was also missed when
 the profile was sent one level down, under "sections", as the composite does.
 Both redaction functions now match these flags, and the item is removed.
-"experience.company" still means the company of every job.
+"experience.company" still means the company of every job, in the CV too, where
+it used to match nothing. The CV is built from the redacted profile, so the level
+of a language or the title of a publication can be flagged as well, and a flagged
+skill no longer comes back through the normalised skills. The motivation, the
+briefing and the consistency check read the same filtered profile; the briefing
+prompt was not filtered at all.
+
+A flag names a position, not an item. Reading a CV again can change the order of
+the jobs or projects, so flags on one item have to be checked after an import.

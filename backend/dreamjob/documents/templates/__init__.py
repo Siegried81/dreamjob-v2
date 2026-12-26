@@ -19,7 +19,9 @@ profile, which is what the consistency check then verifies (CR-405, RK-03).
 from __future__ import annotations
 
 import importlib
+import os
 import pkgutil
+import tempfile
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
@@ -392,8 +394,49 @@ def render(
     what was ``left_out``.  When the rest is too long by itself, the last projects
     and the bullets of older positions go back in and ``pages`` says so: removing
     them would have gained nothing.
+
+    Trials are printed next to the target and moved there once both files exist:
+    the target may be a CV that is already approved.
     """
     module = get_template(template_key)
+    pdf_path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=pdf_path.parent) as trials:
+        trial_docx, trial_pdf = Path(trials) / "cv.docx", Path(trials) / "cv.pdf"
+        left_out, pages = _render_cut(module, cv, trial_docx, trial_pdf)
+        _publish([(trial_docx, docx_path), (trial_pdf, pdf_path)])
+    return {
+        "template": module.TEMPLATE_KEY,
+        "docx_path": str(docx_path),
+        "pdf_path": str(pdf_path),
+        "left_out": left_out,
+        "pages": pages,
+    }
+
+
+def _publish(files: list[tuple[Path, Path]]) -> None:
+    """Move new files over the old ones, all or none.
+
+    Windows refuses to replace a file that a viewer holds open, and a package with
+    a new DOCX beside an old PDF would hold two different CVs.
+    """
+    set_aside: list[tuple[Path, Path]] = []
+    try:
+        for new, target in files:
+            if target.exists():
+                old = new.with_name(f"previous-{target.name}")
+                os.replace(target, old)
+                set_aside.append((old, target))
+            os.replace(new, target)
+    except OSError:
+        for old, target in set_aside:
+            os.replace(old, target)
+        raise
+
+
+def _render_cut(
+    module: ModuleType, cv: CvDocument, docx_path: Path, pdf_path: Path
+) -> tuple[list[str], int]:
+    """Print a copy of ``cv``, cut until it fits; what was cut, and the pages left."""
     cv = deepcopy(cv)
     left_out: list[str] = []
     core, core_cuts = None, 0
@@ -410,11 +453,5 @@ def render(
             break
         left_out.append(cut)
         pdf = module.render_pdf(cv, pdf_path)
-    docx = module.render_docx(cv, docx_path)
-    return {
-        "template": module.TEMPLATE_KEY,
-        "docx_path": str(docx),
-        "pdf_path": str(pdf),
-        "left_out": left_out,
-        "pages": _page_count(pdf),
-    }
+    module.render_docx(cv, docx_path)
+    return left_out, _page_count(pdf)

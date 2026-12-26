@@ -272,6 +272,12 @@ export function CvPanel({
         <span className="muted">Tailoring</span>
         <span>
           {cv.tailored_by_llm ? 'Tailored to this role' : 'Straight from the profile'}
+          {/* Only on a CV written before positions were always kept. */}
+          {cv.dropped_positions?.length > 0 && (
+            <span className="small muted">
+              · {cv.dropped_positions.length} positions left out of this version
+            </span>
+          )}
           {cv.shortened_positions?.length > 0 && (
             <span className="small muted">
               · {cv.shortened_positions.length} older positions cut to a title and dates

@@ -55,6 +55,7 @@ from dreamjob.documents.templates import (
 )
 from dreamjob.llm.client import BudgetExhausted, LLMClient, LLMError, flag_path
 from dreamjob.pipeline.enrichment import load_prompt
+from dreamjob.pipeline.skills import normalise_skill
 
 log = logging.getLogger(__name__)
 
@@ -73,7 +74,10 @@ _BULLET_PREFIX = re.compile(r"^\s*[-*•–—▪·]+\s*")
 #: Its bracket goes only when nothing else is in it, and "see page 4 of the
 #: report" is part of the sentence.
 _POINTER = r"(?:see|voir|zie|siehe) (?:page|pagina|Seite) \d+"
-_PAGE_POINTER = re.compile(rf"\s*\(\s*{_POINTER}\s*\)|[\s:,;]*\b{_POINTER}(?=\s*(?:[.,;:)]|$))", re.I)
+#: Each look-behind starts a run of spaces once, or a long run costs its square.
+_PAGE_POINTER = re.compile(
+    rf"(?<!\s)\s*\(\s*{_POINTER}\s*\)|(?<![\s:,;])[\s:,;]*\b{_POINTER}(?=\s*(?:[.,;:)]|$))", re.I
+)
 _SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+(?=[A-ZÀ-ÖØ-Þ0-9])")
 
 
@@ -88,6 +92,7 @@ class Disclosure:
     Paths are dotted paths into ``profile_version.sections``.  A blocked
     container blocks everything under it, so flagging ``contact`` removes the
     whole contact block rather than only a field literally named ``contact``.
+    A path without a list position ("projects.detail") covers every item.
     """
 
     def __init__(self, paths: set[str] | None = None):
@@ -95,8 +100,11 @@ class Disclosure:
 
     def blocked(self, path: str) -> bool:
         candidate = flag_path(path)
+        every_item = re.sub(r"\.\d+(?=\.|$)", "", candidate)
         return any(
-            candidate == blocked or candidate.startswith(f"{blocked}.") for blocked in self.paths
+            f"{spelling}.".startswith(f"{blocked}.")
+            for blocked in self.paths
+            for spelling in (candidate, every_item)
         )
 
     def photo_blocked(self) -> bool:
@@ -138,6 +146,29 @@ class Disclosure:
             return node
 
         return walk(sections or {}, "")
+
+
+def open_profile(inputs: dict[str, Any]) -> tuple[dict[str, Any], list[dict]]:
+    """The profile sections and the normalised skills, without what FR-106 withholds.
+
+    The normalised skills are made from the stated ones, so a flagged skill would
+    come back through them, under its own name or the taxonomy's.
+    """
+    stated = (inputs.get("profile_version") or {}).get("sections") or {}
+    sections = Disclosure(set(inputs.get("do_not_disclose") or set())).redact(stated)
+    rows = inputs.get("skills") or []
+    withheld = set(_labels(stated)) - set(_labels(sections))
+    if withheld:
+        names = {label.lower() for label in withheld}
+        names |= {m.normalised_label.lower() for m in map(normalise_skill, withheld) if m}
+        rows = [
+            row for row in rows
+            if not names & {
+                str(row.get(key) or "").strip().lower()
+                for key in ("normalised_label", "raw_label")
+            }
+        ]
+    return sections, rows
 
 
 # ---------------------------------------------------------------------------
@@ -196,7 +227,8 @@ def build_base_document(
     language = normalise_language(language)
     disclosure = Disclosure(set(inputs.get("do_not_disclose") or set()))
     version = inputs.get("profile_version") or {}
-    sections: dict[str, Any] = version.get("sections") or {}
+    # Redacted once, here: a field a section builder starts to read is covered too.
+    sections, skill_rows = open_profile(inputs)
     seeker = inputs.get("seeker") or {}
     opportunity = inputs.get("opportunity") or {}
     company = inputs.get("company") or {}
@@ -205,10 +237,10 @@ def build_base_document(
         language=language,
         contact=_contact(sections, seeker, disclosure),
         summary=_summary(sections, inputs, disclosure),
-        experience=_experience(sections, disclosure, language),
-        education=_education(sections, disclosure),
-        skills=_skills(sections, inputs.get("skills") or [], disclosure),
-        languages=_languages(sections, disclosure),
+        experience=_experience(sections),
+        education=_education(sections),
+        skills=_skills(sections, skill_rows),
+        languages=_languages(sections),
         photo_path=_photo(version, disclosure),
         accent=accent,
         target=CvTarget(
@@ -228,7 +260,7 @@ def build_base_document(
     )
     for key in ("certifications", "publications", "projects", "honors", "volunteering",
                 "courses"):
-        setattr(document, key, _entries(sections, key, disclosure))
+        setattr(document, key, _entries(sections, key))
     _rank_for_opportunity(document, inputs)
     return document
 
@@ -358,62 +390,53 @@ def split_bullets(text: str | None) -> list[str]:
     ]
 
 
-def _experience(sections: dict, disclosure: Disclosure, language: str) -> list[CvExperience]:
-    if disclosure.blocked("experience"):
-        return []
+def _text(value: Any) -> str | None:
+    return (str(value).strip() or None) if value is not None else None
+
+
+def _experience(sections: dict) -> list[CvExperience]:
     out: list[CvExperience] = []
-    for index, entry in enumerate(sections.get("experience") or []):
-        base = f"experience.{index}"
-        if disclosure.blocked(base):
-            continue
-        company = disclosure.filter_text(f"{base}.company", entry.get("company")) or ""
-        title = disclosure.filter_text(f"{base}.title", entry.get("title")) or ""
+    for entry in sections.get("experience") or []:
+        company = _text(entry.get("company")) or ""
+        title = _text(entry.get("title")) or ""
         if not company and not title:
             continue
         out.append(
             CvExperience(
                 company=company,
                 title=title,
-                start=disclosure.filter_text(f"{base}.start", entry.get("start")),
-                end=disclosure.filter_text(f"{base}.end", entry.get("end")),
+                start=_text(entry.get("start")),
+                end=_text(entry.get("end")),
                 current=bool(entry.get("current")),
-                location=disclosure.filter_text(f"{base}.location", entry.get("location")),
-                bullets=split_bullets(
-                    disclosure.filter_text(f"{base}.description", entry.get("description"))
-                ),
+                location=_text(entry.get("location")),
+                bullets=split_bullets(_text(entry.get("description"))),
             )
         )
     return out
 
 
-def _education(sections: dict, disclosure: Disclosure) -> list[CvEducation]:
-    if disclosure.blocked("education"):
-        return []
-    out: list[CvEducation] = []
-    for index, entry in enumerate(sections.get("education") or []):
-        base = f"education.{index}"
-        if disclosure.blocked(base):
-            continue
-        school = disclosure.filter_text(f"{base}.school", entry.get("school"))
-        if not school:
-            continue
-        out.append(
-            CvEducation(
-                school=school,
-                degree=disclosure.filter_text(f"{base}.degree", entry.get("degree")),
-                field_of_study=disclosure.filter_text(f"{base}.field", entry.get("field")),
-                start_year=disclosure.filter_text(f"{base}.start_year", entry.get("start_year")),
-                end_year=disclosure.filter_text(f"{base}.end_year", entry.get("end_year")),
-                detail=disclosure.filter_text(f"{base}.description", entry.get("description")),
-            )
+def _education(sections: dict) -> list[CvEducation]:
+    return [
+        CvEducation(
+            school=school,
+            degree=_text(entry.get("degree")),
+            field_of_study=_text(entry.get("field")),
+            start_year=_text(entry.get("start_year")),
+            end_year=_text(entry.get("end_year")),
+            detail=_text(entry.get("description")),
         )
-    return out
+        for entry in sections.get("education") or []
+        if (school := _text(entry.get("school")))
+    ]
 
 
-def _skills(sections: dict, skill_rows: list[dict], disclosure: Disclosure) -> list[str]:
-    labels: list[str] = []
-    if not disclosure.blocked("top_skills"):
-        labels += [str(s).strip() for s in (sections.get("top_skills") or []) if str(s).strip()]
+def _labels(sections: dict) -> list[str]:
+    """The skills the profile states, as it words them."""
+    return [str(s).strip() for s in (sections.get("top_skills") or []) if str(s).strip()]
+
+
+def _skills(sections: dict, skill_rows: list[dict]) -> list[str]:
+    labels = _labels(sections)
     if len(labels) < ENOUGH_SKILLS:
         # FR-107 normalised skills, strongest first (the repository already orders).
         # Some are inferred from prose, so a CV with a full list of its own keeps it.
@@ -431,9 +454,7 @@ def _skills(sections: dict, skill_rows: list[dict], disclosure: Disclosure) -> l
     return out
 
 
-def _languages(sections: dict, disclosure: Disclosure) -> list[CvLanguage]:
-    if disclosure.blocked("languages"):
-        return []
+def _languages(sections: dict) -> list[CvLanguage]:
     out: list[CvLanguage] = []
     for entry in sections.get("languages") or []:
         if isinstance(entry, str):
@@ -447,20 +468,15 @@ def _languages(sections: dict, disclosure: Disclosure) -> list[CvLanguage]:
     return out
 
 
-def _entries(sections: dict, key: str, disclosure: Disclosure) -> list[CvEntry]:
-    if disclosure.blocked(key):
-        return []
+def _entries(sections: dict, key: str) -> list[CvEntry]:
     out: list[CvEntry] = []
-    for index, entry in enumerate(sections.get(key) or []):
-        base = f"{key}.{index}"
-        if disclosure.blocked(base):
-            continue
+    for entry in sections.get(key) or []:
         if isinstance(entry, str):
             title = entry.strip()
             detail, date = None, None
         else:
             title = str(entry.get("title") or "").strip()
-            detail = disclosure.filter_text(f"{base}.detail", entry.get("detail"))
+            detail = _text(entry.get("detail"))
             date = entry.get("start") or entry.get("end") or entry.get("date")
         if title:
             out.append(CvEntry(title=title, detail=detail, date=str(date) if date else None))

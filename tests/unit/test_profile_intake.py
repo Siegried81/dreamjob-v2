@@ -857,8 +857,9 @@ def test_job_titles_in_capitals_stay_in_the_experience_of_a_word_cv(tmp_path) ->
         document.add_paragraph().add_run(text).bold = bold
     document.save(str(tmp_path / "cv.docx"))
     sections = parse_cv(tmp_path / "cv.docx").sections
-    assert [e["title"] for e in sections["experience"]] == [
-        "CUSTOMER EXPERIENCE MANAGER", "Acme", "FULL STACK DEVELOPER", "Beta",
+    assert [(e["title"], e["company"], e["start"], e["end"]) for e in sections["experience"]] == [
+        ("CUSTOMER EXPERIENCE MANAGER", "Acme", "2020", "2022"),
+        ("FULL STACK DEVELOPER", "Beta", "2018", "2020"),
     ]
     assert sections["top_skills"] == []
     assert sections["other"] == {"MILITARY SERVICE": "One year."}
@@ -882,9 +883,11 @@ def test_a_capitals_title_naming_experience_is_a_job_but_a_second_heading_is_not
     document.save(str(tmp_path / "cv.docx"))
     sections = parse_cv(tmp_path / "cv.docx").sections
     jobs = sections["experience"]
-    assert [e["title"] for e in jobs] == ["MANAGER, CUSTOMER EXPERIENCE", "Acme", "Clerk"]
-    assert (jobs[2]["company"], jobs[2]["location"]) == ("Beta", "Ghent")
-    assert (jobs[2]["start"], jobs[2]["end"]) == ("2018-01", "2020-03")
+    assert [(e["title"], e["company"]) for e in jobs] == [
+        ("MANAGER, CUSTOMER EXPERIENCE", "Acme"), ("Clerk", "Beta"),
+    ]
+    assert jobs[1]["location"] == "Ghent"
+    assert (jobs[1]["start"], jobs[1]["end"]) == ("2018-01", "2020-03")
     assert [c["title"] for c in sections["certifications"]] == [
         "AWS Cloud Practitioner", "Scrum Master PSM I",
     ]
@@ -908,6 +911,62 @@ def test_square_bullets_are_not_glued_together(tmp_path) -> None:
     from dreamjob.pipeline.cv_parser import _BULLET_RE
 
     assert all(_BULLET_RE.match(f"{mark} Built it") for mark in "▪●◦‣·•-")
+
+
+@pytest.mark.parametrize(("title", "dated", "bold", "employer"), [
+    ("Consultant", "Acme\t2019 - 2021", False, True),
+    ("Consultant", "Product Owner\t2019 - 2021", False, False),
+    ("Consultant", "Barista\t2019 - 2021", True, False),
+    ("Acme Consulting", "Data Analyst\t2019 - 2021", False, False),
+])
+def test_only_an_employer_joins_the_title_above_it(title, dated, bold, employer) -> None:
+    from dreamjob.pipeline.cv_parser import CvLine, _names_employer_only
+
+    following = CvLine(text=dated, lead=dated if bold else "")
+    assert _names_employer_only(title, CvLine(text=title, lead=title), following) is employer
+    assert not _names_employer_only(title, CvLine(text=title), following), "plain text is no title"
+
+
+def test_a_dated_job_under_a_full_width_bullet_is_not_the_end_of_it(tmp_path) -> None:
+    pytest.importorskip("reportlab")
+    path = tmp_path / "cv.pdf"
+    _styled_pdf(path, [
+        (0, 18, [("Alex Mercier", True)], None),
+        (22, 11, [("EXPERIENCE", True)], None),
+        (20, 10, [("Data Engineer · Acme NV · Brussels", False)], "2021 - 2023"),
+        (13, 10, [("- Built the pipelines that load the sales figures of every shop each "
+                   "night, with some checks that will stop every bad", False)], None),
+        (13, 10, [("file of the year.", False)], None),
+        (13, 10, [("- Wrote the reports that the finance team of every shop reads on Monday, "
+                   "with some checks that will stop every bad", False)], None),
+        (13, 10, [("Data Analyst · Beta BV · Ghent", False)], "2019 - 2021"),
+    ])
+    jobs = parse_cv(path).sections["experience"]
+    assert [(e["title"], e["start"]) for e in jobs] == [
+        ("Data Engineer", "2021"), ("Data Analyst", "2019"),
+    ]
+    assert "every bad file of the year." in jobs[0]["description"]
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ("English (C1), French", [("English", "C1"), ("French", None)]),
+    ("Dutch, English: fluent", [("Dutch", None), ("English", "fluent")]),
+    ("Dutch (native, spoken daily), written and spoken", [("Dutch", "native")]),
+    ("English, French", [("English", None), ("French", None)]),
+    ("Tamil    C1", [("Tamil", "C1")]),
+    ("English  C1    French", [("English", "C1"), ("French", None)]),
+])
+def test_a_language_without_a_level_is_kept_beside_one_with(text: str, expected: list) -> None:
+    from dreamjob.pipeline.cv_parser import (
+        CvLine,
+        ParsedDocument,
+        _read_language_line,
+        empty_profile,
+    )
+
+    doc = ParsedDocument(source="cv", sections=empty_profile())
+    _read_language_line(CvLine(text=text), doc)
+    assert [(e["language"], e["proficiency"]) for e in doc.sections["languages"]] == expected
 
 
 def test_employers_in_capitals_and_single_dates_stay_in_the_experience(tmp_path) -> None:

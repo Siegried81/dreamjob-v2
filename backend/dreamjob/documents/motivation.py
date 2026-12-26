@@ -61,7 +61,7 @@ from typing import Any
 from dreamjob.db.connection import utcnow
 from dreamjob.documents._llm import complete_json, opening_blob
 from dreamjob.documents.consistency import fold
-from dreamjob.documents.cv_generator import PROJECT_EXCERPT_CHARS, Disclosure, _entries
+from dreamjob.documents.cv_generator import PROJECT_EXCERPT_CHARS, _entries, open_profile
 from dreamjob.documents.pdf_builder import (
     PdfBuilder,
     cover_page,
@@ -620,15 +620,12 @@ def _llm_content(
             "posting_says_about_employer": list(tag.descriptors) if tag else [],
         }
     composite = inputs.get("composite") or {}
-    version = inputs.get("profile_version") or {}
     dream = inputs.get("dream_job") or {}
 
     prompt = load_prompt(PROMPT_NAME)
     # FR-106: a field flagged "do not disclose" must not leave the building, so
     # the payload sent to the model is redacted, not only the rendered document.
-    sections = Disclosure(set(inputs.get("do_not_disclose") or set())).redact(
-        version.get("sections") or {}
-    )
+    sections, skill_rows = open_profile(inputs)
     blocked = set(inputs.get("do_not_disclose") or set())
     composite_keys = ["career_trajectory", "core_competencies", "achievements",
                       "domains", "seniority", "constraints"]
@@ -645,11 +642,11 @@ def _llm_content(
         # skill the job seeker has as a gap.
         "projects": [
             {"title": project.title, "about": (project.detail or "")[:PROJECT_EXCERPT_CHARS]}
-            for project in _entries(sections, "projects", Disclosure())
+            for project in _entries(sections, "projects")
         ],
         "skills": list(dict.fromkeys([
             *(sections.get("top_skills") or []),
-            *(s.get("normalised_label") for s in inputs.get("skills") or []),
+            *(s.get("normalised_label") for s in skill_rows),
         ])),
         "composite": {key: composite.get(key) for key in composite_keys},
         "dream_job_model": {
