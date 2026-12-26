@@ -1415,10 +1415,11 @@ export default function OpportunitiesPage() {
       })
       setGenerating(false)
       // The batch runs in the background, so the work has to be visible where
-      // it lands: hand the batch size to the Applications screen, which shows
-      // the running progress banner while the packages are written.
+      // it lands: hand the job to the Applications screen, which shows the
+      // running progress banner while the packages are written. A single package
+      // comes back already written, with no job to watch.
       navigate('/applications', {
-        state: { startedGeneration: res?.count ?? selected.length },
+        state: res?.job_id ? { startedGeneration: { jobId: res.job_id, expected: res.count } } : null,
       })
     } catch (e) {
       setGenerating(false)

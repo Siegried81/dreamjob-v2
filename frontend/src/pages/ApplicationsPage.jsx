@@ -19,7 +19,7 @@
  * behind the same server-side guard (RK-05, FR-325).
  */
 
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { Link, useLocation, useNavigate } from 'react-router-dom'
 
 import { api } from '../api/client'
@@ -36,12 +36,14 @@ import {
   ConsistencyBadge,
   PACKAGE_STATUS_LABEL,
   PACKAGE_STATUS_TONE,
+  StateBadge,
   canApprove,
   documentName,
   hardBlockers,
   isSendable,
   photoBlocked,
   toSendRow,
+  unwritten,
 } from '../components/package/shared'
 
 /** The backend budgets 45 seconds per package when it estimates a batch. */
@@ -93,14 +95,6 @@ export default function ApplicationsPage() {
   const packages = data?.list?.packages || []
   const counts = data?.list?.counts || {}
 
-  // Arriving from the Opportunities screen: it started a batch and handed us
-  // the size. Stash it, then start watching once the package list has loaded.
-  const pendingGen = useRef(
-    typeof location.state?.startedGeneration === 'number' && location.state.startedGeneration > 0
-      ? location.state.startedGeneration
-      : null,
-  )
-
   const visible = useMemo(
     () => (filter === 'all' ? packages : packages.filter((p) => p.status === filter)),
     [packages, filter],
@@ -110,37 +104,44 @@ export default function ApplicationsPage() {
   const byId = useMemo(() => Object.fromEntries(packages.map((p) => [p.id, p])), [packages])
   /* --- Generation (FR-321) ------------------------------------------------ */
 
-  const madeSoFar = gen ? Math.max(0, packages.length - gen.base) : 0
-
   // A batch started on the Opportunities screen arrives as navigation state.
-  // Once the list has loaded, take up the same watch the local path uses, then
-  // clear the state so a refresh does not restart it.
+  // Clear it once taken, so a refresh does not start the watch again.
   useEffect(() => {
-    if (!data || pendingGen.current == null) return
-    const expected = pendingGen.current
-    pendingGen.current = null
-    setGen({ expected, base: packages.length, startedAt: Date.now() })
+    const started = location.state?.startedGeneration
+    if (!started?.jobId) return
+    setGen({ ...started, done: 0 })
     navigate(location.pathname, { replace: true, state: null })
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [data])
+  }, [])
 
-  // The API starts the batch but exposes no route to read the job back, so the
-  // watch is on its output: poll the list, and give up at half again the
-  // backend's own estimate, since a package regenerated in place adds no row.
+  // The job says when the batch is over: a package written again adds no row and
+  // a failed one leaves none. A batch started elsewhere has no job here, only
+  // rows being written.
+  const writing = packages.some((p) => p.generating)
   useEffect(() => {
-    if (!gen) return undefined
-    const deadline = gen.startedAt + Math.max(60, gen.expected * SECONDS_PER_PACKAGE * 1.5) * 1000
-    const timer = setInterval(() => {
-      if (Date.now() > deadline) setGen(null)
-      else reload()
+    if (!gen && !writing) return undefined
+    const timer = setInterval(async () => {
+      if (gen) {
+        try {
+          const job = await applyApi.generationJob(gen.jobId)
+          if (job.running) {
+            setGen((g) => (g?.jobId === gen.jobId ? { ...g, done: job.done } : g))
+          } else {
+            setGen((g) => (g?.jobId === gen.jobId ? null : g))
+            const problem = unwritten(job)
+            if (problem) setActionError(new Error(problem))
+          }
+        } catch (e) {
+          // The batch goes on without this screen; stop watching and say why.
+          setGen(null)
+          setActionError(e)
+        }
+      }
+      reload()
     }, POLL_MS)
     return () => clearInterval(timer)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [gen?.startedAt, gen?.expected])
-
-  useEffect(() => {
-    if (gen && madeSoFar >= gen.expected) setGen(null)
-  }, [gen, madeSoFar])
+  }, [gen?.jobId, writing])
 
   async function generate() {
     setActionError(null)
@@ -150,8 +151,8 @@ export default function ApplicationsPage() {
         setSelectedId(res.package?.id || null)
         reload()
       } else {
-        // NFR-502: a batch runs as a job; this screen watches it by its output.
-        setGen({ expected: res.count, base: packages.length, startedAt: Date.now() })
+        // NFR-502: a batch runs as a job, and this screen watches that job.
+        setGen({ jobId: res.job_id, expected: res.count, done: 0 })
       }
     } catch (e) {
       setActionError(e)
@@ -354,9 +355,9 @@ export default function ApplicationsPage() {
             job={{
               kind: 'Generating application packages',
               status: 'running',
-              progress_done: madeSoFar,
+              progress_done: gen.done,
               progress_total: gen.expected,
-              estimated_seconds: Math.max(0, (gen.expected - madeSoFar) * SECONDS_PER_PACKAGE),
+              estimated_seconds: Math.max(0, (gen.expected - gen.done) * SECONDS_PER_PACKAGE),
             }}
           />
           <p className="small muted" style={{ margin: '6px 0 0' }}>
@@ -469,10 +470,14 @@ export default function ApplicationsPage() {
                     <span className="apl-row-title">{p.opportunity_title || 'Untitled role'}</span>
                     <span className="small muted">{p.company_name || 'Unknown company'}</span>
                     <span className="row row-wrap" style={{ gap: 5, marginTop: 4 }}>
-                      <Badge tone={PACKAGE_STATUS_TONE[p.status]}>
-                        {PACKAGE_STATUS_LABEL[p.status] || p.status}
-                      </Badge>
-                      {p.consistency_status !== 'pass' && (
+                      {p.generating ? (
+                        <StateBadge state="generating" />
+                      ) : (
+                        <Badge tone={PACKAGE_STATUS_TONE[p.status]}>
+                          {PACKAGE_STATUS_LABEL[p.status] || p.status}
+                        </Badge>
+                      )}
+                      {!p.generating && p.consistency_status !== 'pass' && (
                         <ConsistencyBadge status={p.consistency_status} />
                       )}
                       {p.opportunity_kind === 'speculative' && (

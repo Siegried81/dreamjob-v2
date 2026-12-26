@@ -664,3 +664,58 @@ profile has none. The prompt now asks for "I" and forbids guessing a gender.
 Competencies and domains stay short labels, because they are matched against
 adverts.
 Composites already stored keep their text until they are built again.
+
+## 2026-12-26: one generation at a time per opportunity
+
+The package row is created before its documents, because the files are stored
+under its id. For a few minutes the Apply Browser showed that empty row as a
+"Draft" and offered to generate it again, which paid for the same model calls
+twice. A row being written now has its own state, `generating`. A second run
+skips it, and approving, editing, re-templating, discarding, deleting and
+sending are refused until the run ends, since its last write would undo them.
+It works both ways: while one of those actions runs on a package, a generation
+cannot start on it. A batch reports the packages it left alone for that reason.
+
+The list of what is being written lives in memory: a killed process leaves
+nothing locked. It covers one server process, which is how the app runs. With
+several, it has to become a lock in the database.
+
+A first generation that fails before any document is stored removes its row and
+its files, so the opportunity goes back to "Nothing generated".
+
+## 2026-12-26: the reviewing model reads the e-mail, and no longer the composite
+
+"Checked by a reviewing model" used to mean the CV only. The e-mail went through
+the mechanical checks, which look at figures and names, so "two production
+projects" for one production project and one proof of concept passed. The model
+now reads the e-mail in a call of its own, and its doubts are listed above the
+text. They still do not fail the check: only a figure or a name missing from the
+profile does.
+
+The profile it compares with no longer includes the composite. A model wrote the
+composite, so an error in it vouched for the same error in the CV. It was also
+almost half of the text: with it, the request passed Groq's 8,000 tokens and was
+refused, and the CV went unread as well.
+
+A doubt is dropped when the sentence it quotes is not in the document: the model
+once quoted "LangChain" where the e-mail said "LangGraph", and that failed the
+check on the model's own mistake.
+
+Saving an edit checks again without a model, so the doubts on sentences that did
+not change are kept until the next full check.
+
+`judge_ran` is now true only when both parts were read. Packages checked before
+keep their report until the checks are run again. The model is given the first
+12,000 characters of an e-mail, and a longer one does not count as read. The
+report lists the parts read in full under `judged`, and the screen names them.
+
+## 2026-12-26: a queued message is checked again when it leaves
+
+A message refused by the send window waits in the queue, sometimes overnight.
+When its time came, only the sending limits were checked again, so a package
+whose approval had been withdrawn, or whose check had failed since, still went
+out. The queue now applies the same content checks as a direct send, and marks
+the message "failed" with the reason. It does the same when the contact's address
+has changed since, because the limits were checked for the old one. A package
+being written stays queued. Follow-ups skip the content checks: their
+application has already gone out.

@@ -1424,3 +1424,141 @@ def test_imap_authentication_string_is_the_xoauth2_form():
         _xoauth2_string("seeker@gmail.test", "ya29.token")
         == "user=seeker@gmail.test\x01auth=Bearer ya29.token\x01\x01"
     )
+
+
+def _queued_overnight(world) -> str:
+    from dreamjob.mail import dispatcher
+
+    held = dispatcher.send_package(
+        world["package_id"],
+        world["seeker_id"],
+        approved_by=world["seeker_id"],
+        now=datetime(2026, 9, 9, 2, 0, tzinfo=UTC),  # 04:00 in Brussels
+    )
+    assert held["status"] == "queued"
+    return held["dispatch_id"]
+
+
+MORNING = datetime(2026, 9, 9, 7, 30, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ({"status": "draft"}, "FR-324"),
+        ({"consistency_status": "fail"}, "FR-322"),
+        ({"leak_scan_status": "fail"}, "NFR-206"),
+    ],
+)
+def test_the_queue_does_not_send_what_a_direct_send_refuses(world, change, reason):
+    """The approval may be withdrawn while the message waits for its window."""
+    from dreamjob.db.connection import update_row
+    from dreamjob.db.repositories import dispatch as repo
+    from dreamjob.mail import dispatcher
+
+    dispatch_id = _queued_overnight(world)
+    update_row("application_package", world["package_id"], change)
+    result = dispatcher.process_queue(world["seeker_id"], now=MORNING)["results"][0]
+    assert result["status"] == "failed" and reason in result["reason"]
+    assert repo.get_dispatch(dispatch_id, world["seeker_id"])["delivery_status"] == "failed"
+    assert world["backend"].sent == []
+
+
+def test_the_queue_does_not_write_to_somebody_its_rails_were_not_checked_for(world):
+    from dreamjob.db.connection import update_row
+    from dreamjob.mail import dispatcher
+
+    dispatch_id = _queued_overnight(world)
+    update_row("dispatch", dispatch_id, {"recipient_email": "before@acme.test"})
+    result = dispatcher.process_queue(world["seeker_id"], now=MORNING)["results"][0]
+    assert result["status"] == "failed" and "recipient changed" in result["reason"]
+    assert world["backend"].sent == []
+
+
+def test_the_queue_waits_for_a_package_being_written(world):
+    from dreamjob.db.connection import query_one
+    from dreamjob.db.repositories import dispatch as repo
+    from dreamjob.documents.package import generating
+    from dreamjob.mail import dispatcher
+
+    dispatch_id = _queued_overnight(world)
+    before = repo.get_dispatch(dispatch_id, world["seeker_id"])
+    opportunity_id = query_one(
+        "SELECT opportunity_id FROM application_package WHERE id = ?", (world["package_id"],)
+    )["opportunity_id"]
+    with generating(opportunity_id):
+        result = dispatcher.process_queue(world["seeker_id"], now=MORNING)["results"][0]
+    assert result["status"] == "held"
+    row = repo.get_dispatch(dispatch_id, world["seeker_id"])
+    assert (row["delivery_status"], row["last_error"]) == ("queued", before["last_error"])
+    assert world["backend"].sent == []
+    again = dispatcher.process_queue(world["seeker_id"], now=MORNING)
+    assert again["results"][0]["status"] == "sent"
+
+
+@pytest.mark.parametrize("queued", [False, True])
+def test_a_generation_cannot_start_while_the_message_leaves(world, queued, monkeypatch):
+    """The CV attached must be the one that was approved, to the end of the send."""
+    from dreamjob.db.connection import query_one
+    from dreamjob.mail import dispatcher
+
+    from tests.unit.test_generation_in_flight import _try_to_generate
+
+    opportunity_id = query_one(
+        "SELECT opportunity_id FROM application_package WHERE id = ?", (world["package_id"],)
+    )["opportunity_id"]
+    if queued:
+        _queued_overnight(world)
+    deliver, told = dispatcher._deliver, []
+
+    def watched(*args, **kwargs):
+        told.append(_try_to_generate(opportunity_id))
+        return deliver(*args, **kwargs)
+
+    monkeypatch.setattr(dispatcher, "_deliver", watched)
+    if queued:
+        dispatcher.process_queue(world["seeker_id"], now=MORNING)
+    else:
+        dispatcher.send_package(
+            world["package_id"], world["seeker_id"], approved_by="a", now=MORNING
+        )
+    assert told == ["refused"]
+
+
+def test_a_second_drain_leaves_a_sent_message_alone(world, monkeypatch):
+    """Its list was read before the first one sent it."""
+    from dreamjob.db.repositories import dispatch as repo
+    from dreamjob.mail import dispatcher
+
+    dispatch_id = _queued_overnight(world)
+    stale = repo.due_queued(world["seeker_id"], now=MORNING.isoformat(), limit=5)
+    dispatcher.process_queue(world["seeker_id"], now=MORNING)
+    monkeypatch.setattr(repo, "due_queued", lambda *args, **kwargs: stale)
+    dispatcher.process_queue(world["seeker_id"], now=MORNING)
+    assert repo.get_dispatch(dispatch_id, world["seeker_id"])["delivery_status"] == "sent"
+    assert len(world["backend"].sent) == 1
+
+
+def test_two_drains_at_once_send_a_follow_up_once(world, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from dreamjob.db.connection import update_row
+    from dreamjob.mail import dispatcher
+
+    dispatch_id = _queued_overnight(world)
+    update_row("dispatch", dispatch_id, {"kind": "follow_up", "follow_up_draft": "Any news?"})
+    deliver = dispatcher._deliver
+
+    def slow(*args, **kwargs):
+        time.sleep(0.5)  # long enough for the other drain to read the row
+        return deliver(*args, **kwargs)
+
+    monkeypatch.setattr(dispatcher, "_deliver", slow)
+    with ThreadPoolExecutor(2) as pool:
+        drains = [
+            pool.submit(dispatcher.process_queue, world["seeker_id"], now=MORNING)
+            for _ in range(2)
+        ]
+        for drain in drains:
+            drain.result(30)
+    assert len(world["backend"].sent) == 1

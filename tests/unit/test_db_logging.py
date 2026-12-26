@@ -61,11 +61,15 @@ def log_file(tmp_path: Path) -> Iterator[Path]:
     os.environ["DREAMJOB_ENV"] = "development"
     get_settings.cache_clear()
     db_logging.reset()
+    # A test that started the app leaves the real log files attached to it.
+    channel = logging.getLogger("dreamjob.database")
+    attached, channel.handlers = channel.handlers, []
 
     migrate()
     yield tmp_path / "logs" / "database.log"
 
     db_logging.reset()
+    channel.handlers = attached
     for key, value in saved.items():
         if value is None:
             os.environ.pop(key, None)

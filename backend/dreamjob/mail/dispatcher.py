@@ -41,6 +41,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from dreamjob.config import get_settings
 from dreamjob.db.repositories import contacts as contacts_repo
 from dreamjob.db.repositories import dispatch as repo
+from dreamjob.documents.package import GenerationInProgress, holding
 from dreamjob.mail import composer
 from dreamjob.mail.base import (
     MailBackend,
@@ -413,15 +414,48 @@ def send_package(
     both passed the guard and put the same cold e-mail on the wire twice.  The
     lock serialises them so the second sees the first's dispatch row.
     """
-    with _package_send_lock(package_id):
-        return _send_package_locked(
-            package_id,
-            job_seeker_id,
-            approved_by=approved_by,
-            backend_key=backend_key,
-            now=now,
-            ignore_window=ignore_window,
-            require_approval=require_approval,
+    try:
+        with _package_send_lock(package_id), holding(job_seeker_id, package_id):
+            return _send_package_locked(
+                package_id,
+                job_seeker_id,
+                approved_by=approved_by,
+                backend_key=backend_key,
+                now=now,
+                ignore_window=ignore_window,
+                require_approval=require_approval,
+            )
+    except GenerationInProgress as exc:
+        raise SendRefused(str(exc)) from exc
+
+
+def assert_content_sendable(package: dict, *, require_approval: bool = True) -> None:
+    """Refuse a package whose documents may not leave, whatever the hour.
+
+    The direct send, the queue and the dry run all call this, so a message held
+    overnight meets the same conditions in the morning.
+    """
+    if require_approval and package.get("status") != "approved":
+        raise SendRefused(
+            f"Package {package['id']} is {package.get('status')!r}. FR-324 requires the job seeker "
+            "to approve generated material before it is sent."
+        )
+    # FR-322 with the FR-324 override: a failed consistency check blocks the
+    # send unless the job seeker approved it with a recorded reason.
+    if package.get("consistency_status") == "fail" and not (
+        package.get("consistency_override") or ""
+    ).strip():
+        raise SendRefused(
+            "The factual-consistency check on this CV failed (FR-322); fix or regenerate it, "
+            "or approve it with a recorded override, before sending."
+        )
+    # NFR-206 has no override: a leak scan that fails now - after the profile,
+    # company or contact data changed - must block here too, or the send paths
+    # would enforce it only at the moment of approval.
+    if package.get("leak_scan_status") == "fail":
+        raise SendRefused(
+            "The confidentiality check on this CV failed (NFR-206); regenerate it before "
+            "sending. This check cannot be overridden."
         )
 
 
@@ -448,28 +482,7 @@ def _send_package_locked(
     package = repo.package_for_dispatch(package_id, job_seeker_id)
     if package is None:
         raise SendRefused("No such application package for this job seeker.")
-    if require_approval and package.get("status") != "approved":
-        raise SendRefused(
-            f"Package {package_id} is {package.get('status')!r}. FR-324 requires the job seeker "
-            "to approve generated material before it is sent."
-        )
-    # FR-322 with the FR-324 override: a failed consistency check blocks the
-    # send unless the job seeker approved it with a recorded reason.
-    if package.get("consistency_status") == "fail" and not (
-        package.get("consistency_override") or ""
-    ).strip():
-        raise SendRefused(
-            "The factual-consistency check on this CV failed (FR-322); fix or regenerate it, "
-            "or approve it with a recorded override, before sending."
-        )
-    # NFR-206 has no override: a leak scan that fails now - after the profile,
-    # company or contact data changed - must block here too, or the send paths
-    # would enforce it only at the moment of approval.
-    if package.get("leak_scan_status") == "fail":
-        raise SendRefused(
-            "The confidentiality check on this CV failed (NFR-206); regenerate it before "
-            "sending. This check cannot be overridden."
-        )
+    assert_content_sendable(package, require_approval=require_approval)
 
     existing = repo.already_sent_to(job_seeker_id, package.get("contact_email") or "", package_id)
     if existing and existing.get("sent_at"):
@@ -687,6 +700,121 @@ def _deliver(
     }
 
 
+def _send_queued(job_seeker_id: str, row: dict, moment: datetime) -> dict:
+    """Send one queued dispatch, or say why it is held or failed.
+
+    An application is checked again here: hours pass between the queue and the
+    send, and the approval may have been withdrawn or the CV written again.
+    """
+
+    def failed(reason: str) -> dict:
+        repo.update_dispatch(row["id"], {"delivery_status": "failed", "last_error": reason[:1000]})
+        return {"dispatch_id": row["id"], "status": "failed", "reason": reason}
+
+    # Another drain may have dealt with it since the list was read.
+    current = repo.get_dispatch(row["id"], job_seeker_id) or {}
+    if current.get("delivery_status") != "queued":
+        return {"dispatch_id": row["id"], "status": current.get("delivery_status") or "gone"}
+
+    is_follow_up = row.get("kind") == "follow_up"
+    package = repo.package_for_dispatch(row["application_package_id"], job_seeker_id)
+    if package is None:
+        return failed("package no longer exists")
+    if not is_follow_up:
+        try:
+            assert_content_sendable(package)
+        except SendRefused as exc:
+            return failed(str(exc))
+        contact_email = (package.get("contact_email") or "").strip().casefold()
+        if contact_email != (row["recipient_email"] or "").strip().casefold():
+            # The rails below are checked for the address on the row, while the
+            # message is composed for the contact on the package.
+            return failed("the recipient changed after this was queued; send it again")
+    decision = check_send_allowed(
+        job_seeker_id,
+        recipient_email=row["recipient_email"],
+        email_validation=package.get("contact_email_validation"),
+        objected=bool(package.get("contact_objected")),
+        country=package.get("company_country"),
+        locations=package.get("company_locations"),
+        jurisdiction=package.get("company_jurisdiction"),
+        now=moment,
+    )
+    if not decision.allowed:
+        repo.update_dispatch(
+            row["id"],
+            {
+                "scheduled_for": decision.retry_at,
+                "recipient_timezone": decision.timezone,
+                **({} if decision.deferrable else {"delivery_status": "failed"}),
+                "last_error": decision.reason,
+            },
+        )
+        return {"dispatch_id": row["id"], "status": "held", "reason": decision.reason}
+
+    seeker = repo.seeker_identity(job_seeker_id) or {}
+    parent = (
+        repo.get_dispatch(row["parent_dispatch_id"], job_seeker_id)
+        if row.get("parent_dispatch_id")
+        else None
+    )
+    # The text the job seeker approved was stored on the dispatch when it
+    # was queued.  The parent's draft is only a fallback for rows written
+    # before that; without one, composing from the package would resend the
+    # application itself (FR-327, FR-324).
+    follow_up_body = row.get("follow_up_draft") or (parent or {}).get("follow_up_draft")
+    if is_follow_up and not (follow_up_body or "").strip():
+        return failed("the approved follow-up text is missing; draft it again")
+
+    try:
+        backend, _account = resolve_backend(job_seeker_id, row["backend"])
+    except MailBackendNotConfigured as exc:
+        # Nothing is wrong with this dispatch - the mailbox behind it is
+        # gone.  Hold it rather than failing every queued message because a
+        # token expired.
+        repo.update_dispatch(row["id"], {"last_error": str(exc)[:1000]})
+        return {"dispatch_id": row["id"], "status": "held", "reason": str(exc)}
+
+    # Composition can refuse the message (a missing body, an attachment
+    # FR-321 forbids).  That is this row's problem, not the batch's: one
+    # bad dispatch must not stop the queue draining.
+    try:
+        message = composer.compose(
+            package,
+            seeker=seeker,
+            from_email=backend.sender_address(),
+            language=package.get("language"),
+            subject=row["subject"] if is_follow_up else None,
+            body=follow_up_body if is_follow_up else None,
+            in_reply_to=row.get("in_reply_to"),
+            references=row.get("references_header"),
+            attachments=[] if is_follow_up else None,
+        )
+    except MailBackendError as exc:
+        return failed(str(exc))
+    message.message_id = row["message_id"] or message.message_id
+    try:
+        outcome = _deliver(
+            row["id"],
+            backend,
+            message,
+            job_seeker_id=job_seeker_id,
+            package=None if is_follow_up else package,
+            approved_by=row.get("approved_by") or "system",
+            follow_up_after_days=None if is_follow_up else follow_up_days(),
+            settings_snapshot={"timezone": decision.timezone, "from_queue": True},
+            now=moment,
+        )
+        if is_follow_up and parent:
+            repo.update_dispatch(
+                parent["id"],
+                {"follow_up_sent_at": moment.isoformat(timespec="seconds")},
+            )
+        return outcome
+    except MailBackendError as exc:
+        return {"dispatch_id": row["id"], "status": "failed", "reason": str(exc)}
+
+
 def process_queue(job_seeker_id: str, *, limit: int = 25, now: datetime | None = None) -> dict:
     """Send the queued dispatches whose window has opened (FR-325).
 
@@ -697,116 +825,20 @@ def process_queue(job_seeker_id: str, *, limit: int = 25, now: datetime | None =
     results: list[dict] = []
     queued = repo.due_queued(job_seeker_id, now=moment.isoformat(timespec="seconds"), limit=limit)
     for row in queued:
-        package = repo.package_for_dispatch(row["application_package_id"], job_seeker_id)
-        if package is None:
-            repo.update_dispatch(
-                row["id"], {"delivery_status": "failed", "last_error": "package no longer exists"}
-            )
-            continue
-        decision = check_send_allowed(
-            job_seeker_id,
-            recipient_email=row["recipient_email"],
-            email_validation=package.get("contact_email_validation"),
-            objected=bool(package.get("contact_objected")),
-            country=package.get("company_country"),
-            locations=package.get("company_locations"),
-            jurisdiction=package.get("company_jurisdiction"),
-            now=moment,
+        # A follow-up carries its own approved text and no attachment, so nothing
+        # that happens to the package's documents concerns it. It only has to
+        # keep a second drain from sending it too.
+        hold = (
+            _package_send_lock(row["application_package_id"])
+            if row.get("kind") == "follow_up"
+            else holding(job_seeker_id, row["application_package_id"])
         )
-        if not decision.allowed:
-            repo.update_dispatch(
-                row["id"],
-                {
-                    "scheduled_for": decision.retry_at,
-                    "recipient_timezone": decision.timezone,
-                    **({} if decision.deferrable else {"delivery_status": "failed"}),
-                    "last_error": decision.reason,
-                },
-            )
-            results.append({"dispatch_id": row["id"], "status": "held", "reason": decision.reason})
-            continue
-
-        seeker = repo.seeker_identity(job_seeker_id) or {}
-        parent = (
-            repo.get_dispatch(row["parent_dispatch_id"], job_seeker_id)
-            if row.get("parent_dispatch_id")
-            else None
-        )
-        is_follow_up = row.get("kind") == "follow_up"
-        # The text the job seeker approved was stored on the dispatch when it
-        # was queued.  The parent's draft is only a fallback for rows written
-        # before that; without one, composing from the package would resend the
-        # application itself (FR-327, FR-324).
-        follow_up_body = row.get("follow_up_draft") or (parent or {}).get("follow_up_draft")
-        if is_follow_up and not (follow_up_body or "").strip():
-            repo.update_dispatch(
-                row["id"],
-                {
-                    "delivery_status": "failed",
-                    "last_error": "the approved follow-up text is missing; draft it again",
-                },
-            )
-            results.append(
-                {
-                    "dispatch_id": row["id"],
-                    "status": "failed",
-                    "reason": "the approved follow-up text is missing; draft it again",
-                }
-            )
-            continue
-
         try:
-            backend, _account = resolve_backend(job_seeker_id, row["backend"])
-        except MailBackendNotConfigured as exc:
-            # Nothing is wrong with this dispatch - the mailbox behind it is
-            # gone.  Hold it rather than failing every queued message because a
-            # token expired.
-            repo.update_dispatch(row["id"], {"last_error": str(exc)[:1000]})
+            with hold:
+                results.append(_send_queued(job_seeker_id, row, moment))
+        except GenerationInProgress as exc:
+            # Not stored on the row: whoever holds the package may be sending it.
             results.append({"dispatch_id": row["id"], "status": "held", "reason": str(exc)})
-            continue
-
-        # Composition can refuse the message (a missing body, an attachment
-        # FR-321 forbids).  That is this row's problem, not the batch's: one
-        # bad dispatch must not stop the queue draining.
-        try:
-            message = composer.compose(
-                package,
-                seeker=seeker,
-                from_email=backend.sender_address(),
-                language=package.get("language"),
-                subject=row["subject"] if is_follow_up else None,
-                body=follow_up_body if is_follow_up else None,
-                in_reply_to=row.get("in_reply_to"),
-                references=row.get("references_header"),
-                attachments=[] if is_follow_up else None,
-            )
-        except MailBackendError as exc:
-            repo.update_dispatch(
-                row["id"], {"delivery_status": "failed", "last_error": str(exc)[:1000]}
-            )
-            results.append({"dispatch_id": row["id"], "status": "failed", "reason": str(exc)})
-            continue
-        message.message_id = row["message_id"] or message.message_id
-        try:
-            outcome = _deliver(
-                row["id"],
-                backend,
-                message,
-                job_seeker_id=job_seeker_id,
-                package=None if is_follow_up else package,
-                approved_by=row.get("approved_by") or "system",
-                follow_up_after_days=None if is_follow_up else follow_up_days(),
-                settings_snapshot={"timezone": decision.timezone, "from_queue": True},
-                now=moment,
-            )
-            if is_follow_up and parent:
-                repo.update_dispatch(
-                    parent["id"],
-                    {"follow_up_sent_at": moment.isoformat(timespec="seconds")},
-                )
-            results.append(outcome)
-        except MailBackendError as exc:
-            results.append({"dispatch_id": row["id"], "status": "failed", "reason": str(exc)})
         moment = datetime.now(UTC)
     return {"processed": len(results), "results": results}
 

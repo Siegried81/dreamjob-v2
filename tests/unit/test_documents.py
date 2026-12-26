@@ -844,11 +844,214 @@ def test_the_judge_cannot_fail_a_package_on_its_own() -> None:
                 ]
             }
 
-    findings, error = judge("CV text", facts, Dislikes())
+    findings, error = judge("I am a great fit for the team.", facts, Dislikes())
 
     assert error is None
     assert findings, "the finding is still reported"
     assert findings[0].severity == "medium", "but it cannot fail the document"
+
+
+class _Judge:
+    """Answers per part, and keeps what it was sent."""
+
+    def __init__(self, **answers: object) -> None:
+        self.answers, self.sent = answers, {}
+
+    def complete_json(self, task: str, system: str, user: str, **kwargs: object) -> object:
+        untrusted = dict(kwargs["untrusted"])
+        part = "email" if "email" in untrusted else "cv"
+        self.sent[part] = untrusted
+        answer = self.answers.get(part, [])
+        if isinstance(answer, Exception):
+            raise answer
+        return {"unsupported": answer}
+
+
+def _judged_report(llm: _Judge, email: str = "", **changes: object):
+    from dreamjob.db.repositories import applications as repo
+    from dreamjob.documents.consistency import run_checks
+    from dreamjob.documents.cv_generator import build_base_document
+
+    ids = seed()
+    inputs = {**_inputs(ids), **changes}
+    return run_checks(
+        build_base_document(inputs, language="nl"), inputs,
+        repo.provenance_corpus(ids["seeker"], ids["opportunity"]),
+        extra_parts={"email": email} if email else None, llm=llm,
+    )
+
+
+def test_the_judge_reads_the_email_too() -> None:
+    """The e-mail is what leaves the machine, so it is read as the CV is."""
+    claim = "built pipelines for many banking clients"
+    llm = _Judge(email=[{"quote": claim, "severity": "high", "why": "One client."}])
+    report = _judged_report(llm, f"Subject\nI have {claim}.")
+
+    assert claim in llm.sent["email"]["email"] and set(llm.sent) == {"cv", "email"}
+    doubts = [f for f in report.findings if f.signal == "llm_judge"]
+    assert [(f.locus, f.claim, f.severity) for f in doubts] == [("email", claim, "medium")]
+    assert report.judge_ran and report.status == "pass"
+
+
+def test_a_figure_the_opening_states_does_not_fail_the_email() -> None:
+    """The judge accepts in the e-mail what ``check_free_text`` accepts there."""
+    from dreamjob.documents.consistency import judge, profile_facts
+
+    facts = profile_facts(_inputs(seed()))
+    quote = "the 87 people you mention"
+    llm = _Judge(email=[{"quote": quote, "severity": "high"}])
+
+    allowed, _ = judge(quote, facts, llm, part="email", allow_figures={"87"})
+    refused, _ = judge(quote, facts, llm, part="email")
+    assert (allowed[0].severity, refused[0].severity) == ("medium", "high")
+
+
+def test_a_misquote_by_the_judge_is_dropped() -> None:
+    """A name only the judge wrote must not fail the package, nor a prefix of a real one."""
+    llm = _Judge(email=[
+        {"quote": "built agents with LangChain", "severity": "high"},
+        {"quote": "built agents with Lang", "severity": "high"},
+        {"quote": "built agents ... for many clients", "severity": "medium"},
+    ])
+    report = _judged_report(llm, "Subject\nI built agents with LangGraph for many clients.")
+
+    assert [f.claim for f in report.findings if f.signal == "llm_judge"] == [
+        "built agents ... for many clients"
+    ]
+    assert report.status == "pass"
+
+
+def test_an_email_too_long_for_the_judge_is_not_called_read() -> None:
+    """Its end was never sent, so a doubt found there earlier must not be cleared."""
+    from dreamjob.documents.consistency import JUDGE_LIMIT
+
+    llm = _Judge()
+    report = _judged_report(llm, "Subject\n" + "word " * (JUDGE_LIMIT // 5))
+    assert len(llm.sent["email"]["email"]) == JUDGE_LIMIT
+    assert (report.judge_ran, report.as_dict()["judged"]) == (False, ["cv"])
+    assert "only the first" in report.judge_error
+
+
+def test_a_long_quote_is_kept_whole() -> None:
+    """Shortened, it would still match after the end of the sentence was corrected."""
+    from dreamjob.documents.consistency import quoted_in
+
+    quote = "I worked " + "for many clients " * 25 + "in banking"
+    report = _judged_report(
+        _Judge(email=[{"quote": quote, "severity": "medium"}]), f"Subject\n{quote}."
+    )
+    claim = next(f.claim for f in report.findings if f.signal == "llm_judge")
+    assert claim == quote
+    assert not quoted_in(claim, quote.replace("in banking", "in insurance"))
+
+
+def test_a_judge_that_read_only_half_says_so() -> None:
+    from dreamjob.llm.client import LLMError
+
+    report = _judged_report(_Judge(email=LLMError("too large")), "Subject\nText.")
+
+    assert not report.judge_ran
+    assert report.judge_error.startswith("email: ")
+
+
+def test_the_judge_is_not_given_the_composite_as_proof() -> None:
+    """A model wrote it, so a claim it invented would vouch for itself."""
+    claim = "ran production at Globex"
+    llm = _Judge(email=[{"quote": claim, "severity": "medium"}])
+    report = _judged_report(
+        llm, f"Subject\nI {claim}.", composite={"narrative": f"I {claim}."}
+    )
+
+    assert "Acme" in llm.sent["cv"]["profile"]
+    assert "Globex" not in llm.sent["cv"]["profile"]
+    assert claim in [f.claim for f in report.findings if f.signal == "llm_judge"]
+
+
+def test_the_judge_is_not_sent_the_lines_the_system_wrote() -> None:
+    """The internship terms are the seeker's own choice, not a claim to doubt."""
+    from dreamjob.db.repositories import applications as repo
+    from dreamjob.documents.consistency import run_checks
+    from dreamjob.documents.cv_generator import build_base_document
+
+    ids, llm = seed(), _Judge()
+    inputs = _inputs(ids)
+    corpus = repo.provenance_corpus(ids["seeker"], ids["opportunity"])
+    corpus["boilerplate"] = "I am looking for an internship of 6 months."
+    run_checks(
+        build_base_document(inputs, language="en"), inputs, corpus, llm=llm,
+        extra_parts={"email": f"Subject\nMy own line.\n\n{corpus['boilerplate']}"},
+    )
+
+    assert "My own line." in llm.sent["email"]["email"]
+    assert "6 months" not in llm.sent["email"]["email"]
+
+
+def test_an_edit_keeps_the_doubts_on_sentences_it_did_not_change() -> None:
+    """Saving re-checks without a model: a typo fixed elsewhere answers no doubt."""
+    from dreamjob.db.repositories import applications as repo
+    from dreamjob.documents import package as package_module
+
+    ids = seed()
+    package = package_module.generate(ids["seeker"], ids["opportunity"], actor="test")
+    kept, gone = "veel klanten in de bank", "twee projecten in productie"
+    report = package["consistency_report"]
+    report["findings"] = [
+        {"kind": "judge", "locus": "email", "claim": claim, "severity": "high",
+         "detail": "", "evidence": None, "signal": "llm_judge"}
+        for claim in (kept, gone)
+    ]
+    repo.update_package(package["id"], ids["seeker"], {"consistency_report": report})
+
+    edited = package_module.edit(
+        ids["seeker"], package["id"], {"email_body": f"Beste Els,\n\nIk had {kept}.\n"}
+    )
+    doubts = [
+        (f["claim"], f["severity"]) for f in edited["consistency_report"]["findings"]
+        if f["signal"] == "llm_judge"
+    ]
+    assert doubts == [(kept, "high")]
+    assert edited["consistency_status"] == "fail"
+
+
+def test_a_part_the_judge_has_just_cleared_gets_no_old_doubts() -> None:
+    """A refused e-mail call says nothing about the CV the model did read."""
+    from dreamjob.db.repositories import applications as repo
+    from dreamjob.documents import package as package_module
+    from dreamjob.documents.templates import from_dict
+    from dreamjob.llm.client import LLMError
+
+    ids = seed()
+    package = package_module.generate(ids["seeker"], ids["opportunity"], actor="test")
+    cv = from_dict(package["generation_notes"]["cv_document"]).plain_text()
+    old = {"kind": "judge", "severity": "medium", "detail": "", "evidence": None,
+           "signal": "llm_judge"}
+    quotes = {
+        part: next(line for line in text.splitlines() if len(line.split()) > 3)
+        for part, text in (("cv", cv), ("email", package["email_body"]))
+    }
+    report = package["consistency_report"]
+    report["findings"] = [{**old, "locus": k, "claim": v} for k, v in quotes.items()]
+    package = repo.update_package(
+        package["id"], ids["seeker"], {"consistency_report": report}
+    )
+
+    checked = package_module.run_consistency(
+        ids["seeker"], package, llm=_Judge(email=LLMError("429"))
+    )
+    assert [
+        f["locus"] for f in checked["consistency_report"]["findings"]
+        if f["signal"] == "llm_judge"
+    ] == ["email"]
+
+
+def test_a_german_name_the_free_text_check_accepts_does_not_escalate() -> None:
+    """Both checks try again without the noun German puts before a name."""
+    from dreamjob.documents.consistency import profile_facts, unsupported_tokens
+
+    facts = profile_facts(_inputs(seed()))
+    text = "Ich bewerbe mich um die Position Head of Growth bei Ihnen."
+    assert unsupported_tokens(text, facts, language="de") != []
+    assert unsupported_tokens(text, facts, allow={"Head of Growth"}, language="de") == []
 
 
 def test_the_judge_tolerates_a_bare_json_array() -> None:

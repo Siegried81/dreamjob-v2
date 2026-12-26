@@ -45,7 +45,7 @@ import PackageDetail from '../components/package/PackageDetail'
 import { BulkApprovalModal, SendAllModal } from '../components/package/Modals'
 import { SendGuardBanner, SendNowProvider } from '../components/package/Send'
 import applyApi from './apply/api'
-import { documentName, isSendable, photoBlocked } from '../components/package/shared'
+import { documentName, isSendable, needsGenerating, photoBlocked, unwritten } from '../components/package/shared'
 
 const PAGE_SIZE = 50
 /** The backend budgets 45 seconds per package when it estimates a batch. */
@@ -122,6 +122,12 @@ export default function ApplyBrowserPage() {
 
   const row = rows.find((r) => r.opportunity_id === selectedId) || null
 
+  // Being written, or waiting its turn in the batch started here.
+  const rowWriting =
+    row?.state === 'generating' ||
+    Boolean(gen?.ids.includes(selectedId) && !gen.finished.includes(selectedId))
+
+  // Read again when the writing ends, which is when there is something to show.
   const detail = useFetch(async () => {
     if (!selectedId) return null
     try {
@@ -132,34 +138,48 @@ export default function ApplyBrowserPage() {
       if (error.status === 404) return null
       throw error
     }
-  }, [selectedId])
+  }, [selectedId, rowWriting])
 
   const pkg = detail.data?.package || null
 
   /* --- Generation, watched by its output (NFR-502) ------------------------ */
 
-  const generatedSoFar = gen
-    ? rows.filter((r) => gen.ids.includes(r.opportunity_id) && r.package_id).length
-    : 0
+  // The rows say what is being written, including by a batch started before
+  // this screen was opened; the job says when the one started here is over.
+  // The open package counts too: a filter may have dropped its row.
+  const writing = rows.some((r) => r.state === 'generating') || Boolean(pkg?.generating)
 
   useEffect(() => {
-    if (!gen) return undefined
-    const deadline =
-      gen.startedAt + Math.max(90, gen.ids.length * SECONDS_PER_PACKAGE * 1.5) * 1000
-    const timer = setInterval(() => {
-      if (Date.now() > deadline) setGen(null)
-      else {
-        list.reload()
-        if (selectedId && gen.ids.includes(selectedId)) detail.reload()
+    if (!gen && !writing) return undefined
+    const timer = setInterval(async () => {
+      if (gen) {
+        try {
+          const job = await applyApi.generationJob(gen.jobId)
+          if (job.running) {
+            const finished = (job.packages || []).map((p) => p.opportunity_id)
+            // The job lists its last 50 packages only, so earlier ones are kept here.
+            setGen((g) =>
+              g?.jobId === gen.jobId
+                ? { ...g, done: job.done, finished: [...new Set([...g.finished, ...finished])] }
+                : g,
+            )
+          } else {
+            setGen((g) => (g?.jobId === gen.jobId ? null : g))
+            const problem = unwritten(job)
+            if (problem) setActionError(new Error(problem))
+          }
+        } catch (error) {
+          // The batch goes on without this screen; stop watching and say why.
+          setGen(null)
+          setActionError(error)
+        }
       }
+      list.reload()
+      if (pkg?.generating) detail.reload()
     }, POLL_MS)
     return () => clearInterval(timer)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [gen?.startedAt, gen?.ids.length, selectedId])
-
-  useEffect(() => {
-    if (gen && generatedSoFar >= gen.expected) setGen(null)
-  }, [gen, generatedSoFar])
+  }, [gen?.jobId, writing, pkg?.generating])
 
   /* --- Photograph state (FR-106) ------------------------------------------ */
 
@@ -203,7 +223,7 @@ export default function ApplyBrowserPage() {
   function startGeneration(ids) {
     return run('gen', async () => {
       const res = await applyApi.generate({ opportunity_ids: ids, selected_only: false })
-      setGen({ ids, expected: res.count ?? ids.length, startedAt: Date.now() })
+      setGen({ jobId: res.job_id, ids, expected: res.count ?? ids.length, done: 0, finished: [] })
     })
   }
 
@@ -349,18 +369,17 @@ export default function ApplyBrowserPage() {
             job={{
               kind: 'Generating application packages',
               status: 'running',
-              progress_done: generatedSoFar,
+              progress_done: gen.done,
               progress_total: gen.expected,
               estimated_seconds: Math.max(
                 0,
-                (gen.expected - generatedSoFar) * SECONDS_PER_PACKAGE,
+                (gen.expected - gen.done) * SECONDS_PER_PACKAGE,
               ),
             }}
           />
           <p className="small muted" style={{ margin: '6px 0 0' }}>
             Each package is four documents, so this takes a while. It continues on the server if
-            you leave the screen; rows fill in as they finish, and only the ones on this page are
-            counted here.
+            you leave the screen; rows fill in as they finish.
           </p>
         </div>
       )}
@@ -391,11 +410,11 @@ export default function ApplyBrowserPage() {
           <div className="row row-wrap" style={{ marginBottom: 12, gap: 8 }}>
             <button
               className="btn"
-              disabled={busy === 'gen' || rows.every((r) => r.package_id)}
+              disabled={busy === 'gen' || Boolean(gen) || !rows.some(needsGenerating)}
               onClick={() =>
-                startGeneration(rows.filter((r) => !r.package_id).map((r) => r.opportunity_id))
+                startGeneration(rows.filter(needsGenerating).map((r) => r.opportunity_id))
               }
-              title="Generate the four documents for every job on this page that has none"
+              title="Write the documents for every job on this page that lacks some of the four"
             >
               <Icon name="sparkle" /> Generate what is missing on this page
             </button>
@@ -484,6 +503,7 @@ export default function ApplyBrowserPage() {
                 templates={statics.data?.templates}
                 photo={photo}
                 busy={busy}
+                generating={rowWriting}
                 advisories={detail.data?.advisories}
                 sendResult={sendResult}
                 sendError={sendError}

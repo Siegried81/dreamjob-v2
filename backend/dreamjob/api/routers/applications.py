@@ -200,6 +200,7 @@ async def generate(
 
     async def worker(ctx: JobContext) -> Any:
         done = int((ctx.checkpoint or {}).get("done") or 0)
+        left: list[dict[str, Any]] = list((ctx.checkpoint or {}).get("results") or [])
         for index, opportunity_id in enumerate(ids):
             if index < done:
                 continue
@@ -208,10 +209,13 @@ async def generate(
                     package_module.generate, seeker.id, opportunity_id, options,
                     actor=seeker.email,
                 )
+            except package_module.GenerationInProgress:
+                # Not a failure of this run, but it wrote nothing here either.
+                left.append({"opportunity_id": opportunity_id, "status": "in_progress"})
             except Exception as exc:  # noqa: BLE001 - one failure must not stop the batch
                 ctx.record_error(f"{opportunity_id}: {exc}")
             ctx.progress(index + 1, len(ids), defer=True)
-            ctx.save_checkpoint(done=index + 1)
+            ctx.save_checkpoint(done=index + 1, results=left)
             yield opportunity_id
 
     await runner.start(job_id, worker)
@@ -264,7 +268,12 @@ def set_cv_template(
 ) -> dict[str, Any]:
     """Re-render the same facts in another template - no model call (FR-322)."""
     _owned(package_id, seeker.id)
-    updated = package_module.regenerate_cv_only(seeker.id, package_id, template=payload.template)
+    try:
+        updated = package_module.regenerate_cv_only(
+            seeker.id, package_id, template=payload.template
+        )
+    except GenerationError as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
     if updated is None:
         raise HTTPException(
             status.HTTP_409_CONFLICT, "This package has no generated CV to re-render"
@@ -286,6 +295,7 @@ def list_packages(
     offset: int = Query(0, ge=0),
     seeker: CurrentSeeker = Depends(current_seeker),
 ) -> dict[str, Any]:
+    writing = package_module.being_written()
     rows = repo.list_packages(
         seeker.id,
         campaign_id=campaign_id,
@@ -296,7 +306,7 @@ def list_packages(
     )
     return {
         "counts": repo.count_packages(seeker.id, campaign_id=campaign_id),
-        "packages": [package_module.preview(row) for row in rows],
+        "packages": [package_module.preview(row, writing) for row in rows],
     }
 
 
@@ -305,17 +315,19 @@ def package_for_opportunity(
     opportunity_id: str, seeker: CurrentSeeker = Depends(current_seeker)
 ) -> dict[str, Any]:
     """FR-331: the opportunity view resolves its package without knowing the id."""
+    writing = package_module.being_written()
     package = repo.latest_for_opportunity(seeker.id, opportunity_id)
     if package is None:
         raise HTTPException(
             status.HTTP_404_NOT_FOUND, "Nothing has been generated for this opportunity yet"
         )
-    return package_module.preview(package)
+    return package_module.preview(package, writing)
 
 
 @router.get("/{package_id}")
 def get_package(package_id: str, seeker: CurrentSeeker = Depends(current_seeker)) -> dict[str, Any]:
-    return package_module.preview(_owned(package_id, seeker.id))
+    writing = package_module.being_written()
+    return package_module.preview(_owned(package_id, seeker.id), writing)
 
 
 @router.patch("/{package_id}")
@@ -352,7 +364,13 @@ def recheck(package_id: str, seeker: CurrentSeeker = Depends(current_seeker)) ->
     llm = None
     if settings.deepseek_api_key or settings.local_llm_base_url:
         llm = LLMClient(campaign_id=package.get("campaign_id"), job_seeker_id=seeker.id)
-    updated = package_module.run_consistency(seeker.id, package, llm=llm)
+    try:
+        with package_module.holding(seeker.id, package_id) as held:
+            if held is None:
+                raise HTTPException(status.HTTP_404_NOT_FOUND, "Application package not found")
+            updated = package_module.run_consistency(seeker.id, held, llm=llm)
+    except GenerationError as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
     return package_module.preview(updated)
 
 
@@ -439,16 +457,21 @@ def delete_package(
             status.HTTP_409_CONFLICT,
             "a sent package is kept as a dispatch record; discard it instead",
         )
-    if not repo.delete_package(package_id, seeker.id):
-        raise HTTPException(
-            status.HTTP_409_CONFLICT,
-            "a sent package is kept as a dispatch record; discard it instead",
-        )
-    # The row is gone first, so these paths can no longer be reached through
-    # the API; a file that cannot be unlinked is logged, not resurrected.
-    removed = package_module.remove_artifacts(
-        package.get(column) for column in package_module.ARTIFACT_PATH_COLUMNS
-    )
+    try:
+        with package_module.holding(seeker.id, package_id) as held:
+            if held is None or not repo.delete_package(package_id, seeker.id):
+                raise HTTPException(
+                    status.HTTP_409_CONFLICT,
+                    "a sent package is kept as a dispatch record; discard it instead",
+                )
+            # The row is gone first, so these paths can no longer be reached
+            # through the API; a file that cannot be unlinked is logged, not
+            # resurrected.
+            removed = package_module.remove_artifacts(
+                held.get(column) for column in package_module.ARTIFACT_PATH_COLUMNS
+            )
+    except GenerationError as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
     record_audit(
         "application_package.deleted",
         entity_type="application_package",

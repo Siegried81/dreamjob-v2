@@ -27,7 +27,10 @@ what will be sent to whom, which is written to the audit trail (NFR-702).
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterable
+import shutil
+import threading
+from collections.abc import Collection, Iterable, Iterator
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -74,6 +77,10 @@ DOWNLOADABLE: dict[str, str] = {
 
 class GenerationError(RuntimeError):
     """The package could not be generated from the data available."""
+
+
+class GenerationInProgress(GenerationError):
+    """Another run is already writing the package for this opportunity."""
 
 
 class NotApprovable(RuntimeError):
@@ -155,6 +162,82 @@ def package_dir(job_seeker_id: str, package_id: str) -> Path:
     return directory
 
 
+#: Opportunities somebody is working on right now: the thread that has each one,
+#: and whether it is writing the documents (``True``) or acting on them.
+#: shortcut: one server process, move to a database lock if the API runs several.
+_busy: dict[str, tuple[int, bool]] = {}
+_busy_lock = threading.Lock()
+
+
+def is_generating(opportunity_id: str) -> bool:
+    """Whether its documents are being written at this moment."""
+    return _busy.get(opportunity_id, (0, False))[1]
+
+
+def being_written() -> set[str]:
+    """Every opportunity whose documents are being written at this moment.
+
+    A screen takes this *before* it reads the rows.  Asked for after, a run that
+    ends in between leaves an unfinished row that looks finished.
+    """
+    return {key for key, (_, writing) in _busy.copy().items() if writing}
+
+
+@contextmanager
+def _claim(opportunity_id: str, *, writing: bool) -> Iterator[None]:
+    """Have one opportunity to yourself, or raise :class:`GenerationInProgress`.
+
+    A thread may enter again what it already has, except to act on documents it
+    is itself in the middle of writing.
+    """
+    me = threading.get_ident()
+    with _busy_lock:
+        before = _busy.get(opportunity_id)
+        if before and (before[0] != me or (before[1] and not writing)):
+            raise GenerationInProgress(
+                "The documents for this opportunity are already being written; "
+                "wait for that run to finish."
+                if before[1]
+                else "Another action on this package is still running; try again in a moment."
+            )
+        _busy[opportunity_id] = (me, writing)
+    try:
+        yield
+    finally:
+        with _busy_lock:
+            if before is None:
+                del _busy[opportunity_id]
+            else:
+                _busy[opportunity_id] = before
+
+
+def generating(opportunity_id: str) -> AbstractContextManager[None]:
+    """Hold one opportunity for the length of a generation.
+
+    A second run would pay for the same model calls and overwrite the first
+    one's files.  The Apply Browser holds it around several calls to
+    :func:`generate`.  It lives in memory so that a killed process leaves no
+    opportunity locked.
+    """
+    return _claim(opportunity_id, writing=True)
+
+
+@contextmanager
+def holding(job_seeker_id: str, package_id: str) -> Iterator[dict[str, Any] | None]:
+    """Keep generations away from a package while something is done with it.
+
+    Looking first and acting after is not enough: a run that starts in between
+    replaces the CV that is being approved or sent.  Yields the package as it is
+    once held, or ``None`` when there is none.
+    """
+    package = repo.get_package(package_id, job_seeker_id)
+    if package is None:
+        yield None
+        return
+    with _claim(package["opportunity_id"], writing=False):
+        yield repo.get_package(package_id, job_seeker_id)
+
+
 def generate(
     job_seeker_id: str,
     opportunity_id: str,
@@ -164,6 +247,37 @@ def generate(
     actor: str | None = None,
 ) -> dict[str, Any]:
     """Produce (or regenerate) the four artefacts for one opportunity."""
+    with generating(opportunity_id):
+        fresh = repo.latest_for_opportunity(job_seeker_id, opportunity_id) is None
+        try:
+            return _generate(job_seeker_id, opportunity_id, options, package_id, actor)
+        except Exception:
+            if fresh:
+                _drop_unwritten(job_seeker_id, opportunity_id)
+            raise
+
+
+def _drop_unwritten(job_seeker_id: str, opportunity_id: str) -> None:
+    """Remove what a failed first generation left: an empty row, stray files.
+
+    The row is created first because the files are stored under its id.  Kept
+    after a failure, it reads as a draft with no documents, and the files
+    already rendered have no path on it for a later delete to find.
+    """
+    package = repo.latest_for_opportunity(job_seeker_id, opportunity_id)
+    if package is None or any(package.get(column) for column in ARTIFACT_PATH_COLUMNS):
+        return
+    if repo.delete_package(package["id"], job_seeker_id):
+        shutil.rmtree(package_dir(job_seeker_id, package["id"]), ignore_errors=True)
+
+
+def _generate(
+    job_seeker_id: str,
+    opportunity_id: str,
+    options: GenerationOptions | None,
+    package_id: str | None,
+    actor: str | None,
+) -> dict[str, Any]:
     options = options or GenerationOptions()
     inputs = repo.generation_inputs(job_seeker_id, opportunity_id)
     if inputs is None:
@@ -415,6 +529,21 @@ def run_consistency(
         use_judge=llm is not None,
     )
 
+    # Saving an edit re-checks without a model, and a call can be refused.  In a
+    # part the model did not read this time, its earlier doubts stay for as long
+    # as the sentence does, or fixing a typo would clear them.
+    texts = {"cv": document.plain_text(), **extra}
+    report.findings = consistency_module.dedupe(
+        report.findings
+        + [
+            consistency_module.Finding(**f)
+            for f in (package.get("consistency_report") or {}).get("findings") or []
+            if f.get("signal") == "llm_judge"
+            and f["locus"] not in report.judged
+            and consistency_module.quoted_in(f["claim"], texts.get(f["locus"], ""))
+        ]
+    )
+
     # FR-323: an email that implies an advertised vacancy blocks dispatch.
     for phrase in (notes.get("email") or {}).get("vacancy_assertions") or []:
         report.findings.append(
@@ -458,41 +587,41 @@ def edit(job_seeker_id: str, package_id: str, changes: dict[str, Any]) -> dict[s
     }
     if not allowed:
         return repo.get_package(package_id, job_seeker_id)
-    package = repo.get_package(package_id, job_seeker_id)
-    if package is None:
-        return None
-    if package["status"] == "sent":
-        raise GenerationError("A sent package can no longer be edited")
-    if allowed.get("contact_id") and not contact_repo.contact_owned_by(
-        job_seeker_id, allowed["contact_id"]
-    ):
-        raise GenerationError("That contact belongs to another job seeker")
-    if allowed.get("contact_id"):
-        objected = _objected_contact(repo.get_contact(allowed["contact_id"]))
-        if objected:
-            raise GenerationError(
-                f"{objected} has objected to being contacted (NFR-302); they cannot be made "
-                "the recipient of a package."
-            )
+    with holding(job_seeker_id, package_id) as package:
+        if package is None:
+            return None
+        if package["status"] == "sent":
+            raise GenerationError("A sent package can no longer be edited")
+        if allowed.get("contact_id") and not contact_repo.contact_owned_by(
+            job_seeker_id, allowed["contact_id"]
+        ):
+            raise GenerationError("That contact belongs to another job seeker")
+        if allowed.get("contact_id"):
+            objected = _objected_contact(repo.get_contact(allowed["contact_id"]))
+            if objected:
+                raise GenerationError(
+                    f"{objected} has objected to being contacted (NFR-302); they cannot be made "
+                    "the recipient of a package."
+                )
 
-    allowed["status"] = "draft"
-    allowed["approved_at"] = None
-    allowed["approved_by"] = None
-    notes = dict(package.get("generation_notes") or {})
-    notes.setdefault("history", []).append(
-        {"at": utcnow(), "action": "edit", "fields": sorted(allowed)}
-    )
-    if "email_body" in allowed and (notes.get("email") or {}).get("speculative"):
-        from dreamjob.documents.intro_email import vacancy_assertions  # noqa: PLC0415
-
-        notes["email"]["vacancy_assertions"] = vacancy_assertions(
-            str(allowed["email_body"]), str(allowed.get("language") or package["language"])
+        allowed["status"] = "draft"
+        allowed["approved_at"] = None
+        allowed["approved_by"] = None
+        notes = dict(package.get("generation_notes") or {})
+        notes.setdefault("history", []).append(
+            {"at": utcnow(), "action": "edit", "fields": sorted(allowed)}
         )
-    allowed["generation_notes"] = notes
-    updated = repo.update_package(package_id, job_seeker_id, allowed)
-    if updated is None:
-        return None
-    return run_consistency(job_seeker_id, updated)
+        if "email_body" in allowed and (notes.get("email") or {}).get("speculative"):
+            from dreamjob.documents.intro_email import vacancy_assertions  # noqa: PLC0415
+
+            notes["email"]["vacancy_assertions"] = vacancy_assertions(
+                str(allowed["email_body"]), str(allowed.get("language") or package["language"])
+            )
+        allowed["generation_notes"] = notes
+        updated = repo.update_package(package_id, job_seeker_id, allowed)
+        if updated is None:
+            return None
+        return run_consistency(job_seeker_id, updated)
 
 
 def approval_blockers(package: dict[str, Any]) -> list[dict[str, Any]]:
@@ -535,7 +664,7 @@ def approval_blockers(package: dict[str, Any]) -> list[dict[str, Any]]:
         blockers.append(
             {
                 "kind": "consistency",
-                "detail": "Claims in the CV are not supported by the profile (FR-322, RK-03).",
+                "detail": "Claims in the documents are not supported by the profile (FR-322, RK-03).",
                 "overridable": True,
                 "findings": [
                     f for f in report.get("findings") or [] if f.get("severity") == "high"
@@ -572,52 +701,71 @@ def approve(
             "Bulk approval requires a summary of what will be sent to whom (FR-324)"
         )
 
-    refused: list[dict[str, Any]] = []
-    approvable: list[str] = []
-    for package in packages:
-        blockers = approval_blockers(package)
-        hard = [b for b in blockers if not b["overridable"]]
-        soft = [b for b in blockers if b["overridable"]]
-        if hard or (soft and not (override_reason or "").strip()):
-            refused.append(
-                {
-                    "package_id": package["id"],
-                    "opportunity": package.get("opportunity_title"),
-                    "company": package.get("company_name"),
-                    "blockers": blockers,
-                }
-            )
-            continue
-        approvable.append(package["id"])
-
-    approved = repo.approve_packages(
-        job_seeker_id, approvable, actor, override_reason=override_reason
-    )
-    if approved:
-        repo.record_audit(
-            job_seeker_id,
-            "application_package.approve",
-            actor=actor,
-            entity_id=approved[0] if len(approved) == 1 else None,
-            detail={
-                "package_ids": approved,
-                "summary": summary,
-                "override_reason": override_reason,
-                "recipients": [
+    with ExitStack() as held:
+        refused: list[dict[str, Any]] = []
+        approvable: list[str] = []
+        busy: set[str] = set()
+        for package in packages:
+            try:
+                held.enter_context(holding(job_seeker_id, package["id"]))
+            except GenerationInProgress:
+                busy.add(package["id"])
+        # Read again once held: these rows are what is approved and audited.
+        packages = repo.packages_by_ids(package_ids, job_seeker_id)
+        for package in packages:
+            blockers = approval_blockers(package)
+            if package["id"] in busy:
+                # Here and not in ``approval_blockers``: the run reads those for its
+                # own result while it still holds the opportunity.
+                blockers.append(
                     {
-                        "package_id": p["id"],
-                        "company": p.get("company_name"),
-                        "opportunity": p.get("opportunity_title"),
-                        "contact": p.get("contact_name"),
-                        "email": p.get("contact_email"),
-                        "subject": p.get("email_subject"),
-                        "consistency": p.get("consistency_status"),
+                        "kind": "status",
+                        "detail": "Its documents are being written or another action on it is running.",
+                        "overridable": False,
                     }
-                    for p in packages
-                    if p["id"] in approved
-                ],
-            },
+                )
+            hard = [b for b in blockers if not b["overridable"]]
+            soft = [b for b in blockers if b["overridable"]]
+            if hard or (soft and not (override_reason or "").strip()):
+                refused.append(
+                    {
+                        "package_id": package["id"],
+                        "opportunity": package.get("opportunity_title"),
+                        "company": package.get("company_name"),
+                        "blockers": blockers,
+                    }
+                )
+                continue
+            approvable.append(package["id"])
+
+        approved = repo.approve_packages(
+            job_seeker_id, approvable, actor, override_reason=override_reason
         )
+        if approved:
+            repo.record_audit(
+                job_seeker_id,
+                "application_package.approve",
+                actor=actor,
+                entity_id=approved[0] if len(approved) == 1 else None,
+                detail={
+                    "package_ids": approved,
+                    "summary": summary,
+                    "override_reason": override_reason,
+                    "recipients": [
+                        {
+                            "package_id": p["id"],
+                            "company": p.get("company_name"),
+                            "opportunity": p.get("opportunity_title"),
+                            "contact": p.get("contact_name"),
+                            "email": p.get("contact_email"),
+                            "subject": p.get("email_subject"),
+                            "consistency": p.get("consistency_status"),
+                        }
+                        for p in packages
+                        if p["id"] in approved
+                    ],
+                },
+            )
     return {"approved": approved, "refused": refused}
 
 
@@ -650,20 +798,20 @@ def bulk_summary(job_seeker_id: str, package_ids: list[str]) -> dict[str, Any]:
 
 
 def discard(job_seeker_id: str, package_id: str, *, actor: str, reason: str | None = None) -> bool:
-    package = repo.get_package(package_id, job_seeker_id)
-    if package is None:
-        return False
-    if package["status"] == "sent":
-        raise GenerationError("A sent package cannot be discarded")
-    repo.discard_package(package_id, job_seeker_id)
-    repo.record_audit(
-        job_seeker_id,
-        "application_package.discard",
-        actor=actor,
-        entity_id=package_id,
-        detail={"reason": reason},
-    )
-    return True
+    with holding(job_seeker_id, package_id) as package:
+        if package is None:
+            return False
+        if package["status"] == "sent":
+            raise GenerationError("A sent package cannot be discarded")
+        repo.discard_package(package_id, job_seeker_id)
+        repo.record_audit(
+            job_seeker_id,
+            "application_package.discard",
+            actor=actor,
+            entity_id=package_id,
+            detail={"reason": reason},
+        )
+        return True
 
 
 # ---------------------------------------------------------------------------
@@ -720,8 +868,11 @@ def document_path(package: dict[str, Any], kind: str, *, for_dispatch: bool = Fa
 # ---------------------------------------------------------------------------
 
 
-def preview(package: dict[str, Any]) -> dict[str, Any]:
-    """The package as the review screen needs it."""
+def preview(package: dict[str, Any], writing: Collection[str] = ()) -> dict[str, Any]:
+    """The package as the review screen needs it.
+
+    ``writing`` is :func:`being_written` from before the package was read.
+    """
     notes = package.get("generation_notes") or {}
     view = {k: v for k, v in package.items() if k != "generation_notes"}
     view["documents"] = {
@@ -730,6 +881,8 @@ def preview(package: dict[str, Any]) -> dict[str, Any]:
     view["attachments"] = [Path(p).name for p in dispatch_attachments(package, strict=False)]
     view["never_sent"] = sorted(seeker_only_documents(package))
     view["blockers"] = approval_blockers(package)
+    opportunity_id = package["opportunity_id"]
+    view["generating"] = opportunity_id in writing or is_generating(opportunity_id)
     view["generation"] = {
         key: notes.get(key) for key in ("cv", "briefing", "motivation", "email", "degradation")
     }
@@ -751,41 +904,41 @@ def regenerate_cv_only(
 
     No model call: the same facts, a different layout.
     """
-    package = repo.get_package(package_id, job_seeker_id)
-    if package is None:
-        return None
-    notes = dict(package.get("generation_notes") or {})
-    if not notes.get("cv_document"):
-        return None
-    document = from_dict(notes["cv_document"])
-    directory = package_dir(job_seeker_id, package_id)
-    rendered = render(document, template, directory / "cv.docx", directory / "cv.pdf")
-    notes.setdefault("history", []).append(
-        {"at": utcnow(), "action": "retemplate", "template": rendered["template"]}
-    )
-    notes["cv"] = {
-        **(notes.get("cv") or {}),
-        "left_out": rendered["left_out"],
-        "pages": rendered["pages"],
-    }
-    return repo.update_package(
-        package_id,
-        job_seeker_id,
-        {
-            "cv_template": rendered["template"],
-            "cv_docx_path": rendered["docx_path"],
-            "cv_pdf_path": rendered["pdf_path"],
-            "generation_notes": notes,
-            # A different template renders a different subset of fields, so the
-            # old approval and its FR-322 report no longer describe this file.
-            # Withdraw both; the package must be checked and approved again.
-            "status": "draft",
-            "approved_at": None,
-            "approved_by": None,
-            "consistency_override": None,
-            "consistency_status": "not_run",
-        },
-    )
+    with holding(job_seeker_id, package_id) as package:
+        if package is None:
+            return None
+        notes = dict(package.get("generation_notes") or {})
+        if not notes.get("cv_document"):
+            return None
+        document = from_dict(notes["cv_document"])
+        directory = package_dir(job_seeker_id, package_id)
+        rendered = render(document, template, directory / "cv.docx", directory / "cv.pdf")
+        notes.setdefault("history", []).append(
+            {"at": utcnow(), "action": "retemplate", "template": rendered["template"]}
+        )
+        notes["cv"] = {
+            **(notes.get("cv") or {}),
+            "left_out": rendered["left_out"],
+            "pages": rendered["pages"],
+        }
+        return repo.update_package(
+            package_id,
+            job_seeker_id,
+            {
+                "cv_template": rendered["template"],
+                "cv_docx_path": rendered["docx_path"],
+                "cv_pdf_path": rendered["pdf_path"],
+                "generation_notes": notes,
+                # A different template renders a different subset of fields, so the
+                # old approval and its FR-322 report no longer describe this file.
+                # Withdraw both; the package must be checked and approved again.
+                "status": "draft",
+                "approved_at": None,
+                "approved_by": None,
+                "consistency_override": None,
+                "consistency_status": "not_run",
+            },
+        )
 
 
 def remove_artifacts(paths: Iterable[str | None]) -> int:
