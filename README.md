@@ -104,7 +104,7 @@ unit tests refuse every host but loopback. A Playwright e2e harness lives under
 2,837 of 2,861 tests pass offline, 24 skipped, none failing (15 need the
 gitignored personal export and CV, 9 skip until `frontend/dist` is built). The
 run takes 9 to 15 minutes, depending on the machine. 251 Python modules (131,947
-lines), 147 JS modules (45,146 lines), 163 test files (75,928 lines), 23 routers
+lines), 147 JS modules (45,146 lines), 163 test files (75,933 lines), 23 routers
 and 364 API paths, 101 tables, 158 indexes, 47 migrations, 36 source adapters
 (30 enabled), 24 versioned prompt templates, 21 help screens and 142 glossary
 terms. 156 of 157 specification requirements are cited in the source (103/104

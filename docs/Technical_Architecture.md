@@ -69,7 +69,7 @@ of taking those constraints seriously rather than working around them.
 
 **Scale** (`backend/**/*.py`, `frontend/**/*.{js,jsx}`, `tests/**/*.py`).
 251 Python modules / 131,947 lines · 147 JS modules / 45,146 lines · 163 test
-files / 75,928 lines · 47 migrations · 24 versioned prompt templates · 36
+files / 75,933 lines · 47 migrations · 24 versioned prompt templates · 36
 declared source adapters, 30 of them enabled. The offline pass count is in
 `README.md`. Lines are counted with `git ls-files 'backend/*.py' | xargs cat | wc -l`,
 and the same with `frontend/*.js frontend/*.jsx` and `tests/*.py`.
@@ -426,7 +426,7 @@ profiled as if it were the client.
 
 ## 9. Testing
 
-**2,909 tests collected, 75,928 lines across 163 files** (`tests/**/*.py`;
+**2,909 tests collected, 75,933 lines across 163 files** (`tests/**/*.py`;
 `-m 'not llm and not load'` deselects 14, leaving 2,895, of which the CI
 command's `tests/unit tests/integration` runs 2,861. The offline pass count is
 in `README.md`).

@@ -1,9 +1,9 @@
 ---
 id: composite_profile
-version: 1.0.0
+version: 1.1.0
 task: profile.composite
 model_preference: strong
-updated: 2026-09-08
+updated: 2026-12-26
 requirements: FR-121, FR-125, FR-126, FR-127, CR-405, CR-410, NFR-205, NFR-602
 description: >
   Synthesises the user-supplied profile and the identity-confirmed online
@@ -33,6 +33,13 @@ Hard rules:
    the supplied material contains it. Skip it silently.
 5. Write in {{language}}. Use the job seeker's own vocabulary where the
    material provides it; do not inflate seniority or achievements.
+6. Write sentences in the first person, as the job seeker would say them ("I
+   moved from finance to data"). In `core_competencies`, `adjacent_competencies`,
+   `domains` and `public_footprint`, `text` stays a short label with no pronoun
+   ("Data engineering"): it is matched against job adverts. Never use "he",
+   "she", "they" or the job seeker's name for the job seeker, and never guess a
+   gender: where {{language}} marks it, choose a wording that does not. A `quote`
+   stays verbatim.
 
 Provenance references use these source types:
 

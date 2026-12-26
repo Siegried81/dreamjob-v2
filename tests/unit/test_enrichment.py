@@ -596,6 +596,11 @@ def test_composite_build_stubbed_llm() -> None:
     assert "Witysk" not in call["user"] and "Witysk" not in call["system"]
     assert "Witysk" in call["untrusted"]["profile"]
     assert call["prompt_version"] == enrichment_pipeline.load_prompt("composite_profile").version
+    # The text can end up in the CV summary, and the profile states no gender.
+    assert "in the first person" in call["system"]
+    assert "never guess a" in call["system"]
+    # Competencies are matched against adverts, so they must not become sentences.
+    assert "stays a short label with no pronoun" in call["system"]
 
 
 def test_composite_without_enrichment_ignores_findings() -> None:
