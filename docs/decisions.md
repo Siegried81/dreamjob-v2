@@ -654,3 +654,13 @@ prompt was not filtered at all.
 
 A flag names a position, not an item. Reading a CV again can change the order of
 the jobs or projects, so flags on one item have to be checked after an import.
+
+## 2026-12-26: the composite profile is written in the first person
+
+The prompt asked for an analyst's portrait, so the model wrote about the job
+seeker and guessed "he" from a CV that states no gender. That text feeds the
+briefing, the motivation and the scoring, and becomes the CV summary when the
+profile has none. The prompt now asks for "I" and forbids guessing a gender.
+Competencies and domains stay short labels, because they are matched against
+adverts.
+Composites already stored keep their text until they are built again.
