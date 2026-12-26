@@ -351,6 +351,15 @@ def test_redaction_uses_the_disclosure_paths(db: str) -> None:
     cleaned = redact(payload, repo.do_not_disclose_paths(db))
     assert cleaned == {"contact": {"name": "T"}}
 
+    jobs = {"experience": [{"company": "A", "title": "x"}, {"company": "B", "title": "y"}]}
+    assert redact(jobs, {"experience.0"}) == {"experience": [{"company": "B", "title": "y"}]}
+    assert redact(jobs, {"experience.1.company"})["experience"][1] == {"title": "y"}
+    for flag in ("/experience/0", "experience[0]", "/sections/experience/0"):
+        assert redact(jobs, {flag}) == {"experience": [{"company": "B", "title": "y"}]}
+    nested = redact({"sections": payload | jobs}, {"contact.address", "experience.0"})
+    assert nested == {"sections": {"contact": {"name": "T"}, "experience": [jobs["experience"][1]]}}
+    assert redact(jobs, {"experience.company"}) == {"experience": [{"title": "x"}, {"title": "y"}]}
+
 
 # ---------------------------------------------------------------------------
 # FR-107: normalised skills with proficiency and recency
@@ -708,6 +717,277 @@ def test_pdf_cv_is_parsed_too(tmp_path) -> None:
     assert "ETL" in (role["description"] or "")
     assert doc.sections["education"][0]["school"] == "KU Leuven"
     assert "Python" in doc.sections["top_skills"]
+
+
+def _styled_pdf(path, rows) -> None:
+    """A PDF whose rows are ``(gap above, size, [(text, bold), ...], right text)``."""
+    from reportlab.lib.pagesizes import A4
+    from reportlab.pdfgen import canvas
+
+    pdf = canvas.Canvas(str(path), pagesize=A4)
+    y = 800.0
+    for gap, size, runs, right in rows:
+        y -= gap
+        x = 40.0
+        for text, bold in runs:
+            font = "Helvetica-Bold" if bold else "Helvetica"
+            pdf.setFont(font, size)
+            pdf.drawString(x, y, text)
+            x += pdf.stringWidth(text, font, size)
+        if right:
+            pdf.setFont("Helvetica", size)
+            pdf.drawRightString(555, y, right)
+    pdf.save()
+
+
+def test_a_pdf_cv_is_read_as_paragraphs_not_printed_lines(tmp_path) -> None:
+    """FR-103: a sentence broken by the page width is not a new job or school.
+
+    Read line by line, a two-page CV became jobs called "decisions." and put its
+    skills, languages and projects in the education section.
+    """
+    pytest.importorskip("reportlab")
+    path = tmp_path / "cv.pdf"
+    _styled_pdf(path, [
+        (0, 18, [("Alex Mercier", True)], None),
+        (18, 11, [("Data Engineer", True)], None),
+        (15, 10, [("Brussels (1000) · alex@example.test", False)], None),
+        (22, 11, [("PROFESSIONAL EXPERIENCE", True)], None),
+        (20, 10, [("Data Engineer — Acme NV", True)], "05/2021 – 12/2023"),
+        (13, 10, [("- Built the pipelines that load the sales figures of every shop each "
+                   "night, with some checks that will stop every bad", False)], None),
+        (12, 10, [("file.", False)], None),
+        (17, 10, [("Data Analyst — Beta BV", True)], "01/2019 – 04/2021"),
+        (13, 10, [("Reports for the finance team.", False)], None),
+        (22, 11, [("TECHNICAL STACK & LANGUAGES", True)], None),
+        (20, 10, [("Data: ", True), ("Python (pandas), SQL", False)], None),
+        (14, 10, [("Learning now: ", True), ("Rust", False)], None),
+        (14, 10, [("Languages: ", True), ("French (native), English (C1)", False)], None),
+        (22, 11, [("DATA SCIENCE PROJECTS — ACADEMY, 2024 · ALL CODE ONLINE", True)], None),
+        (20, 10, [("House prices — from scraping to a web page", True)], None),
+        (13, 10, [("A model trained on 1,200 listings, tested on listings it had never "
+                   "seen before, and then served by a really small web", False)], None),
+        (12, 10, [("application.", False)], None),
+        (17, 10, [("Train delays", True)], None),
+        (13, 10, [("A daily report.", False)], None),
+    ])
+
+    sections = parse_cv(path).sections
+    assert sections["contact"]["location"] == "Brussels (1000)"
+    assert [(e["title"], e["company"], e["start"], e["end"]) for e in sections["experience"]] == [
+        ("Data Engineer", "Acme NV", "2021-05", "2023-12"),
+        ("Data Analyst", "Beta BV", "2019-01", "2021-04"),
+    ]
+    assert sections["experience"][0]["description"].endswith("stop every bad file.")
+    assert sections["experience"][1]["description"] == "Reports for the finance team."
+    assert sections["education"] == []
+    assert sections["top_skills"] == ["Python (pandas)", "SQL"]
+    assert sections["other"]["learning"] == ["Rust"], "being learned is not a skill"
+    assert sections["languages"] == [
+        {"language": "French", "proficiency": "native"},
+        {"language": "English", "proficiency": "C1"},
+    ]
+    assert [p["title"] for p in sections["projects"]] == [
+        "House prices — from scraping to a web page", "Train delays",
+    ]
+    assert sections["projects"][0]["detail"].endswith("small web application.")
+
+
+def test_skill_labels_are_not_mistaken_for_learning_or_speech(tmp_path) -> None:
+    pytest.importorskip("reportlab")
+    path = tmp_path / "cv.pdf"
+    _styled_pdf(path, [
+        (0, 18, [("Alex Mercier", True)], None),
+        (18, 11, [("Data Engineer", True)], None),
+        (22, 11, [("TECHNICAL STACK", True)], None),
+        (20, 10, [("Machine Learning: ", True), ("XGBoost", False)], None),
+        (14, 10, [("Languages: ", True), ("Python, Java", False)], None),
+        (22, 11, [("CERTIFICATIONS", True)], None),
+        (20, 10, [("AZ-900 Azure Fundamentals", False)], None),
+        (14, 10, [("DP-203 Data Engineer", False)], None),
+    ])
+    sections = parse_cv(path).sections
+    assert sections["top_skills"] == ["XGBoost", "Python", "Java"]
+    assert sections["languages"] == [] and "learning" not in sections["other"]
+    assert [c["title"] for c in sections["certifications"]] == [
+        "AZ-900 Azure Fundamentals", "DP-203 Data Engineer",
+    ]
+
+
+def test_spoken_and_programming_languages_on_one_line_are_told_apart(tmp_path) -> None:
+    pytest.importorskip("reportlab")
+    path = tmp_path / "cv.pdf"
+    _styled_pdf(path, [
+        (0, 18, [("Alex Mercier", True)], None),
+        (22, 11, [("SKILLS", True)], None),
+        (20, 10, [("Languages: ", True), ("Python, SQL; French (native), Polish", False)], None),
+    ])
+    sections = parse_cv(path).sections
+    assert sections["top_skills"] == ["Python", "SQL"]
+    assert [x["language"] for x in sections["languages"]] == ["French", "Polish"]
+
+
+@pytest.mark.parametrize(("heading", "key"), [
+    ("TECHNICAL STACK & LANGUAGES", "top_skills"),
+    ("PROGRAMMING LANGUAGES", "top_skills"),
+    ("AI PROJECTS - ACADEMY, 2026", "projects"),
+    ("EXPERIENCE IN BANKING", "experience"),
+    ("SKILLS SUMMARY", "top_skills"),
+    ("FULL STACK DEVELOPER", None),
+    ("FULL-STACK", None),
+    ("CUSTOMER EXPERIENCE MANAGER", None),
+    ("HEAD OF CUSTOMER EXPERIENCE", None),
+])
+def test_a_job_title_does_not_open_a_section(heading: str, key: str | None) -> None:
+    from dreamjob.pipeline.cv_parser import _section_key
+
+    assert _section_key(heading) == key
+
+
+def test_job_titles_in_capitals_stay_in_the_experience_of_a_word_cv(tmp_path) -> None:
+    import docx
+
+    document = docx.Document()
+    for text, bold in [
+        ("EXPERIENCE", True),
+        ("CUSTOMER EXPERIENCE MANAGER", True), ("Acme\t2020 - 2022", False),
+        ("FULL STACK DEVELOPER", True), ("Beta\t2018 - 2020", False),
+        ("MILITARY SERVICE", True), ("One year.", False),
+    ]:
+        document.add_paragraph().add_run(text).bold = bold
+    document.save(str(tmp_path / "cv.docx"))
+    sections = parse_cv(tmp_path / "cv.docx").sections
+    assert [(e["title"], e["company"], e["start"], e["end"]) for e in sections["experience"]] == [
+        ("CUSTOMER EXPERIENCE MANAGER", "Acme", "2020", "2022"),
+        ("FULL STACK DEVELOPER", "Beta", "2018", "2020"),
+    ]
+    assert sections["top_skills"] == []
+    assert sections["other"] == {"MILITARY SERVICE": "One year."}
+
+
+def test_a_capitals_title_naming_experience_is_a_job_but_a_second_heading_is_not(tmp_path) -> None:
+    import docx
+
+    document = docx.Document()
+    for text, bold in [
+        ("EXPERIENCE", True),
+        ("MANAGER, CUSTOMER EXPERIENCE", True), ("Acme\t2020 - 2022", False),
+        ("OTHER EXPERIENCE", True), ("Clerk | Beta\tGhent · Jan 2018 - Mar 2020", False),
+        ("CERTIFICATIONS", True),
+    ]:
+        document.add_paragraph().add_run(text).bold = bold
+    certificate = document.add_paragraph()
+    certificate.add_run("AWS").bold = True
+    certificate.add_run(" Cloud Practitioner")
+    document.add_paragraph("Scrum Master PSM I")
+    document.save(str(tmp_path / "cv.docx"))
+    sections = parse_cv(tmp_path / "cv.docx").sections
+    jobs = sections["experience"]
+    assert [(e["title"], e["company"]) for e in jobs] == [
+        ("MANAGER, CUSTOMER EXPERIENCE", "Acme"), ("Clerk", "Beta"),
+    ]
+    assert jobs[1]["location"] == "Ghent"
+    assert (jobs[1]["start"], jobs[1]["end"]) == ("2018-01", "2020-03")
+    assert [c["title"] for c in sections["certifications"]] == [
+        "AWS Cloud Practitioner", "Scrum Master PSM I",
+    ]
+
+
+@pytest.mark.parametrize(("text", "following", "title"), [
+    ("SENIOR CONSULTANT - SAP PROJECTS", "Acme\t2020 - 2022", True),
+    ("DIRECTOR, EDUCATION", "Acme\t2020 - 2022", True),
+    ("AI PROJECTS - ACADEMY, 2026", "House prices\t2020 - 2022", False),
+    ("PERSONAL PROJECTS", "House prices\t2020 - 2022", False),
+    ("EDUCATION", "Solvay\t2002 - 2007", False),
+])
+def test_a_title_ending_in_a_section_word_is_told_from_a_heading(text, following, title) -> None:
+    from dreamjob.pipeline.cv_parser import _is_job_title
+
+    assert _is_job_title(text, following) is title
+
+
+def test_square_bullets_are_not_glued_together(tmp_path) -> None:
+    pytest.importorskip("reportlab")
+    from dreamjob.pipeline.cv_parser import _BULLET_RE
+
+    assert all(_BULLET_RE.match(f"{mark} Built it") for mark in "▪●◦‣·•-")
+
+
+@pytest.mark.parametrize(("title", "dated", "bold", "employer"), [
+    ("Consultant", "Acme\t2019 - 2021", False, True),
+    ("Consultant", "Product Owner\t2019 - 2021", False, False),
+    ("Consultant", "Barista\t2019 - 2021", True, False),
+    ("Acme Consulting", "Data Analyst\t2019 - 2021", False, False),
+])
+def test_only_an_employer_joins_the_title_above_it(title, dated, bold, employer) -> None:
+    from dreamjob.pipeline.cv_parser import CvLine, _names_employer_only
+
+    following = CvLine(text=dated, lead=dated if bold else "")
+    assert _names_employer_only(title, CvLine(text=title, lead=title), following) is employer
+    assert not _names_employer_only(title, CvLine(text=title), following), "plain text is no title"
+
+
+def test_a_dated_job_under_a_full_width_bullet_is_not_the_end_of_it(tmp_path) -> None:
+    pytest.importorskip("reportlab")
+    path = tmp_path / "cv.pdf"
+    _styled_pdf(path, [
+        (0, 18, [("Alex Mercier", True)], None),
+        (22, 11, [("EXPERIENCE", True)], None),
+        (20, 10, [("Data Engineer · Acme NV · Brussels", False)], "2021 - 2023"),
+        (13, 10, [("- Built the pipelines that load the sales figures of every shop each "
+                   "night, with some checks that will stop every bad", False)], None),
+        (13, 10, [("file of the year.", False)], None),
+        (13, 10, [("- Wrote the reports that the finance team of every shop reads on Monday, "
+                   "with some checks that will stop every bad", False)], None),
+        (13, 10, [("Data Analyst · Beta BV · Ghent", False)], "2019 - 2021"),
+    ])
+    jobs = parse_cv(path).sections["experience"]
+    assert [(e["title"], e["start"]) for e in jobs] == [
+        ("Data Engineer", "2021"), ("Data Analyst", "2019"),
+    ]
+    assert "every bad file of the year." in jobs[0]["description"]
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ("English (C1), French", [("English", "C1"), ("French", None)]),
+    ("Dutch, English: fluent", [("Dutch", None), ("English", "fluent")]),
+    ("Dutch (native, spoken daily), written and spoken", [("Dutch", "native")]),
+    ("English, French", [("English", None), ("French", None)]),
+    ("Tamil    C1", [("Tamil", "C1")]),
+    ("English  C1    French", [("English", "C1"), ("French", None)]),
+])
+def test_a_language_without_a_level_is_kept_beside_one_with(text: str, expected: list) -> None:
+    from dreamjob.pipeline.cv_parser import (
+        CvLine,
+        ParsedDocument,
+        _read_language_line,
+        empty_profile,
+    )
+
+    doc = ParsedDocument(source="cv", sections=empty_profile())
+    _read_language_line(CvLine(text=text), doc)
+    assert [(e["language"], e["proficiency"]) for e in doc.sections["languages"]] == expected
+
+
+def test_employers_in_capitals_and_single_dates_stay_in_the_experience(tmp_path) -> None:
+    pytest.importorskip("reportlab")
+    path = tmp_path / "cv.pdf"
+    _styled_pdf(path, [
+        (0, 18, [("Alex Mercier", True)], None),
+        (22, 11, [("EXPERIENCE", True)], None),
+        (20, 10, [("ACME CONSULTING NV", True)], None),
+        (14, 10, [("Data Analyst", False)], "01/2019 \u2013 04/2021"),
+        (17, 10, [("Data Engineer \u00b7 Beta BV", False)], "Jun 2024"),
+        (13, 10, [("- Built the nightly loads.", False)], None),
+        (17, 10, [("Trainer \u00b7 Gamma BV", False)], "Jul 2024"),
+        (13, 10, [("Taught SQL to the finance team.", False)], None),
+    ])
+    sections = parse_cv(path).sections
+    titles = [e["title"] for e in sections["experience"]]
+    assert "ACME CONSULTING NV" in titles and "Data Analyst" in titles
+    assert not sections["other"]
+    trainer = next(e for e in sections["experience"] if e["title"] == "Trainer")
+    assert (trainer["company"], trainer["duration_raw"]) == ("Gamma BV", "Jul 2024")
 
 
 # ---------------------------------------------------------------------------

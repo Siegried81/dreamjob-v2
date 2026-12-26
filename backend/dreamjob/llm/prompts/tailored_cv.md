@@ -1,9 +1,9 @@
 ---
 id: tailored_cv
-version: 1.0.0
+version: 1.1.0
 task: generate.cv
 model_preference: strong
-updated: 2026-09-08
+updated: 2026-12-25
 requirements: FR-321, FR-322, NFR-205, NFR-206, CR-405, RK-03
 description: >
   Tailors an existing profile to one opportunity.  The model selects, orders
@@ -66,14 +66,18 @@ Return one JSON object:
   as the profile, each `{"index": <the index given in the profile>,
   "include": true|false, "bullets": ["...", "..."]}`.
   * `include` is false only for a position that is irrelevant here *and* older
-    than the most recent three; never drop a recent position, because a gap in
-    the employment history is a red flag for the reader.
+    than the most recent three. It then keeps its title and dates and loses its
+    text; it is never removed.
   * two to four bullets for the positions that matter for this opportunity,
     one or two for the rest. Each bullet a single sentence: what was done and
     what changed as a result.
   * Do not repeat the job title or the employer name inside a bullet.
-- `skills` - the profile's skills, filtered to those that matter for this
-  opportunity and ordered by relevance. Use the profile's own labels, exactly.
+- `projects` - the `index` of each profile project, most relevant to this
+  opportunity first. Only the order is used: the last ones are left out when the
+  CV would run past two pages.
+- `skills` - the profile's skills, those that matter for this opportunity,
+  ordered by relevance. Use the profile's own labels, exactly. The others are
+  printed after them.
   Never add a skill the profile does not list.
 - `notes` - a list of short strings: anything the job seeker should know about
   this tailoring, such as a requirement of the opportunity their profile does

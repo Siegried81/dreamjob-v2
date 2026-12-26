@@ -310,6 +310,263 @@ def test_a_model_that_answers_with_a_list_still_produces_a_cv(tmp_path: Path) ->
     assert any("Tailoring unavailable" in note for note in result.notes)
 
 
+def _inputs_with(**sections: object) -> dict:
+    from dreamjob.db.connection import to_json, update_row
+
+    ids = seed()
+    update_row(
+        "profile_version", ids["profile_version"], {"sections": to_json({**SECTIONS, **sections})}
+    )
+    return _inputs(ids)
+
+
+def _pdf_text(path: str) -> list[str]:
+    import pdfplumber
+
+    with pdfplumber.open(path) as pdf:
+        return [page.extract_text() or "" for page in pdf.pages]
+
+
+@pytest.mark.parametrize("template", ["classic", "modern"])
+def test_a_long_cv_is_cut_to_two_pages_least_relevant_first(tmp_path: Path, template: str) -> None:
+    """FR-322: the projects closest to the opening stay, and every position stays."""
+    from docx import Document
+    from dreamjob.documents.cv_generator import generate_cv
+
+    filler = "Gebouwd, getest en opgeleverd met de klant. " * 14
+    projects = [{"title": f"Project {n}", "detail": filler} for n in range(12)]
+    projects.append({"title": "Databricks platform", "detail": f"Python op Databricks. {filler}"})
+    result = generate_cv(
+        _inputs_with(projects=projects), output_dir=tmp_path, language="nl", template=template
+    )
+
+    pages = _pdf_text(result.pdf_path)
+    assert len(pages) == 2
+    assert len(result.document.projects) == 13, "the stored document stays whole"
+    assert result.document.projects[0].title == "Databricks platform"
+    kept = [p.title for p in result.document.projects if p.title not in result.left_out]
+    assert 3 <= len(kept) < 13
+    assert [job.company for job in result.document.experience] == ["Acme N.V.", "Beta BV"]
+    # The same text in both files.
+    word = Document(result.docx_path)
+    docx_text = "\n".join(p.text for p in word.paragraphs) + "\n".join(
+        cell.text for table in word.tables for row in table.rows for cell in row.cells
+    )
+    for text in ("\n".join(pages), docx_text):
+        assert "Python op Databricks." in text
+        assert all(title in text for title in kept)
+        assert not any(f"{title}\n" in text for title in result.left_out)
+
+
+def test_long_descriptions_lose_no_words_unseen(tmp_path: Path) -> None:
+    """What does not fit is cut by whole bullets and listed, never mid-sentence."""
+    from dreamjob.documents.cv_generator import _clip, generate_cv, split_bullets
+
+    sentence = "Built the nightly loads for every shop and checked them with the team. "
+    assert split_bullets(sentence * 6 + "\nShort line.") == [sentence.strip()] * 6 + ["Short line."]
+    assert len(split_bullets("\n".join(f"Task {n} done" for n in range(6)))) == 6
+    assert _clip("One sentence. Another one", 16) == "One sentence."
+    assert _clip("several plain words", 14) == "several plain"
+
+    job = {"title": "Engineer", "company": "Acme", "start": "2020-01", "end": "2021-01"}
+    lines = [f"Line {n} " + "about the work done for the client " * 6 for n in range(40)]
+    result = generate_cv(
+        _inputs_with(experience=[{**job, "description": "\n".join(lines)}]),
+        output_dir=tmp_path, language="en",
+    )
+    text = " ".join("\n".join(_pdf_text(result.pdf_path)).split())
+    assert result.pages == 2 and result.left_out
+    for line in lines:
+        assert (line.strip() in result.left_out) != (" ".join(line.split()) in text)
+
+
+def test_a_cv_that_cannot_reach_two_pages_says_so(tmp_path: Path) -> None:
+    from dreamjob.documents.cv_generator import generate_cv
+
+    projects = [{"title": f"Project {n}", "detail": "Short."} for n in range(5)]
+    certificates = [{"title": f"Certificate number {n}", "detail": "x"} for n in range(200)]
+    result = generate_cv(
+        _inputs_with(projects=projects, certifications=certificates),
+        output_dir=tmp_path, language="en",
+    )
+    assert result.pages == len(_pdf_text(result.pdf_path)) > 2
+    assert result.as_dict()["pages"] == result.pages
+    kept = [p.title for p in result.document.projects if p.title not in result.left_out]
+    assert len(kept) == 3 and all(t in "".join(_pdf_text(result.pdf_path)) for t in kept)
+
+
+def test_a_full_sidebar_does_not_push_the_name_to_page_two(tmp_path: Path) -> None:
+    from dreamjob.documents.cv_generator import generate_cv
+
+    skills = [f"Skill{n}x (a long list of tools, another tool, a third tool)" for n in range(24)]
+    certificates = [{"title": f"Certificate number {n} of the academy"} for n in range(6)]
+    result = generate_cv(
+        _inputs_with(top_skills=skills, certifications=certificates),
+        output_dir=tmp_path, language="en", template="modern",
+    )
+    pages = [" ".join(page.split()) for page in _pdf_text(result.pdf_path)]
+    # Not the name: the footer of every page has it.
+    assert result.document.experience[0].title in pages[0]
+    assert all(f"Skill{n}x" in " ".join(pages) for n in range(24))
+
+
+def test_older_positions_keep_their_bullets_when_cutting_them_gains_nothing(tmp_path: Path) -> None:
+    from dreamjob.documents.cv_generator import generate_cv
+
+    jobs = [
+        {"company": f"Bank {n}", "title": "Clerk", "description": f"Task {n}a.\nTask {n}b."}
+        for n in range(5)
+    ]
+    certificates = [{"title": f"Certificate number {n}", "detail": "x"} for n in range(200)]
+    result = generate_cv(
+        _inputs_with(experience=jobs, projects=[], certifications=certificates),
+        output_dir=tmp_path, language="en",
+    )
+    assert result.pages > 2 and result.left_out == []
+    assert "Task 4b." in "".join(_pdf_text(result.pdf_path))
+
+
+def test_the_cv_carries_no_generation_stamp(tmp_path: Path) -> None:
+    """The employer reads this file: no "Generated ... Profile version 7" on it."""
+    from docx import Document
+    from dreamjob.documents.cv_generator import generate_cv
+
+    ids = seed()
+    result = generate_cv(_inputs(ids), output_dir=tmp_path, language="en")
+    footer = Document(result.docx_path).sections[0].footer.paragraphs[0].text
+    assert footer == "Stephane van der Aa"
+    assert "Profile version" not in "".join(_pdf_text(result.pdf_path))
+
+
+def test_language_levels_and_page_pointers() -> None:
+    """A level read from an uploaded CV is shown; "see page 2" of that CV is not."""
+    from dreamjob.documents.cv_generator import build_base_document, split_bullets
+
+    inputs = _inputs_with(languages=[{"language": "English", "proficiency": "C1"}])
+    assert build_base_document(inputs, language="en").languages[0].line() == "English - C1"
+    assert split_bullets("Nine projects (two for clients): see page 2.") == [
+        "Nine projects (two for clients)."
+    ]
+    assert split_bullets("Built nine apps (details, see page 2).") == ["Built nine apps (details)."]
+    assert split_bullets("Built nine apps (see page 2).") == ["Built nine apps."]
+    kept = "Results: see page 4 of the annual report."
+    assert split_bullets(kept) == [kept]
+
+
+def test_the_model_orders_projects_but_cannot_write_them() -> None:
+    from dreamjob.documents.cv_generator import apply_tailoring, build_base_document
+
+    inputs = _inputs_with(projects=[{"title": t, "detail": f"{t} detail"} for t in "ABC"])
+    document = build_base_document(inputs, language="en")
+    document, _, _ = apply_tailoring(document, {"projects": [2, 2, 9, "x", 0]})
+    assert [(p.title, p.detail) for p in document.projects] == [
+        ("C", "C detail"), ("A", "A detail"), ("B", "B detail"),
+    ]
+
+
+def test_the_profiles_own_sentences_are_kept_in_their_language(tmp_path: Path) -> None:
+    """A rewrite is for another language or for a revision, never for its own sake."""
+    from dreamjob.documents.cv_generator import generate_cv
+
+    class Rewriter:
+        def complete_json(self, *args: object, **kwargs: object) -> dict:
+            return {
+                "headline": "Rewritten", "summary": "Rewritten.", "skills": ["SQL"],
+                "experience": [{"index": 0, "include": True, "bullets": ["Rewritten."]}],
+            }
+
+    inputs = _inputs_with(
+        summary="I build the data pipelines that the finance team works with every day, "
+                "and I test them with the people who use them.",
+        experience=[{**SECTIONS["experience"][0], "description": "Led the team of 12."}],
+    )
+
+    def written(**kwargs: object) -> tuple:
+        cv = generate_cv(inputs, output_dir=tmp_path, llm=Rewriter(), **kwargs).document
+        assert cv.skills[0] == "SQL"
+        assert ("Python" in cv.skills) != ("instructions" in kwargs), "only a revision drops one"
+        return cv.contact.headline, cv.summary, cv.experience[0].bullets
+
+    assert written(language="en") == (
+        "Data & AI",
+        "I build the data pipelines that the finance team works with every day, "
+        "and I test them with the people who use them.",
+        ["Led the team of 12."],
+    )
+    rewritten = ("Rewritten", "Rewritten.", ["Rewritten."])
+    assert written(language="nl") == rewritten
+    assert written(language="en", instructions="Shorter") == rewritten
+
+
+def test_a_skill_is_matched_without_its_bracket_and_none_is_lost() -> None:
+    """The model said "Python"; the CV of an AI engineer went out without it."""
+    from dreamjob.documents.cv_generator import apply_tailoring, build_base_document
+
+    inputs = _inputs_with(top_skills=[*(f"Tool {n}" for n in range(12)), "Python (pandas, XGBoost)"])
+    document = build_base_document(inputs, language="en")
+    everything = set(document.skills)
+    document, notes, _ = apply_tailoring(document, {"skills": ["Python", "python", "Rust"]})
+    assert document.skills[0] == "Python (pandas, XGBoost)"
+    assert set(document.skills) == everything
+    assert len(notes) == 1 and "Rust" in notes[0]
+
+
+def test_text_too_short_to_recognise_is_not_taken_for_english() -> None:
+    from dreamjob.documents.cv_generator import _keeps_own_words, build_base_document
+
+    inputs = _inputs_with(summary="Pipelines de données.", experience=[])
+    assert not _keeps_own_words(build_base_document(inputs, language="en"), None)
+
+
+def test_a_tool_in_a_bracket_is_a_skill_the_profile_lists() -> None:
+    """The note said "not a skill the profile lists" of a library it does list."""
+    from dreamjob.documents.cv_generator import apply_tailoring, build_base_document
+
+    skills = ["Tool", "Python (pandas, SQL)", "RAG (Qdrant / FAISS)", "SQL"]
+    document = build_base_document(_inputs_with(top_skills=skills), language="en")
+    document, notes, _ = apply_tailoring(document, {"skills": ["FAISS", "pandas", "SQL", "Rust"]})
+    assert document.skills[:3] == ["RAG (Qdrant / FAISS)", "Python (pandas, SQL)", "SQL"]
+    assert notes == ["Dropped 'Rust': not a skill the profile lists."]
+
+
+def test_a_short_skill_name_the_opening_asks_for_comes_first() -> None:
+    from dreamjob.documents.cv_generator import build_base_document
+
+    inputs = _inputs_with(top_skills=[*(f"Tool {n}" for n in range(30)), "R"])
+    inputs["opportunity"] = {**inputs["opportunity"], "required_skills": ["R"]}
+    assert build_base_document(inputs, language="en").skills[0] == "R"
+
+
+def test_an_old_position_loses_its_text_but_never_its_line() -> None:
+    from dreamjob.documents.cv_generator import apply_tailoring, build_base_document
+
+    jobs = [{**SECTIONS["experience"][1], "company": f"Employer {n}"} for n in range(5)]
+    inputs = _inputs_with(experience=jobs)
+    document = build_base_document(inputs, language="nl")
+    answer = {"experience": [{"index": n, "include": False} for n in (0, 4)]}
+    document, _, shortened = apply_tailoring(document, answer)
+    assert [job.company for job in document.experience] == [job["company"] for job in jobs]
+    assert document.experience[0].bullets, "a recent position keeps its text"
+    assert document.experience[4].bullets == []
+    assert shortened == ["Lead Data Engineer - Employer 4"]
+    document = build_base_document(inputs, language="nl")
+    document, _, shortened = apply_tailoring(document, answer, own_words=True)
+    assert document.experience[4].bullets and not shortened
+
+
+def test_a_prompt_carries_the_advert_once_and_no_score_workings() -> None:
+    from dreamjob.documents._llm import opening_blob
+
+    blob = opening_blob({
+        "opportunity": {"title": "Engineer", "description": "The advert.", "score_detail": "x"},
+        "vacancy": {"description": "The advert.", "posted_at": "2026-12-01", "raw_document_id": "r",
+                    "is_remote": False, "language": None},
+    })
+    assert "_id" not in blob and "null" not in blob and '"is_remote": false' in blob
+    assert blob.count("The advert.") == 1 and "score_detail" not in blob
+    assert "2026-12-01" in blob
+
+
 def test_cv_language_follows_the_opportunity() -> None:
     """FR-322 / NFR-501: nl, fr, en and de all produce localised headings."""
     from dreamjob.documents.cv_generator import build_base_document
@@ -363,6 +620,131 @@ def test_do_not_disclose_never_reaches_the_model_payload() -> None:
 
     redacted = Disclosure({"contact.phone"}).redact(sections)
     assert "phone" not in redacted["contact"]
+
+
+@pytest.mark.parametrize("flag", ["projects.0", "projects[0]", "/sections/projects/0"])
+def test_one_flagged_item_of_a_list_never_reaches_the_model(tmp_path: Path, flag: str) -> None:
+    """FR-106: a flag on one project was stored as "projects.0" and looked up as "projects[0]"."""
+    from dreamjob.documents.motivation import generate_motivation
+
+    sent: list[str] = []
+
+    class Reader:
+        def complete_json(self, task: str, system: str, user: str, **kwargs: object) -> dict:
+            sent.append(user)
+            return {}
+
+    inputs = _inputs_with(
+        projects=[{"title": "Secret client", "detail": "Hidden."}, {"title": "Radar", "detail": "Open."}],
+        languages=[{"language": "Dutch"}, {"language": "Swahili"}],
+    )
+    inputs["do_not_disclose"] = {flag, "languages.1", "projects.1.detail"}
+    generate_motivation(inputs, output_dir=tmp_path, language="en", llm=Reader())
+    assert "Radar" in sent[0] and "Dutch" in sent[0]
+    assert not any(word in sent[0] for word in ("Secret client", "Hidden.", "Swahili", "Open."))
+
+
+def test_a_flag_covers_the_field_in_the_cv_and_in_its_prompt() -> None:
+    """FR-106: with a position the flag is about one item, without it about every item."""
+    from dreamjob.documents.cv_generator import _payload, build_base_document
+
+    inputs = _inputs_with(
+        projects=[{"title": "Radar", "detail": "Hidden A."}, {"title": "Ledger", "detail": "Hidden B."}],
+        publications=[{"title": "Hidden title", "detail": "x"}],
+        languages=[{"language": "Dutch", "proficiency": "B1"}, {"language": "French", "proficiency": "C2"}],
+        top_skills=["Python", "Fortran"],
+    )
+    inputs["skills"] = [{"raw_label": "Fortran", "normalised_label": "Fortran (language)"}]
+    inputs["do_not_disclose"] = {
+        "projects.detail", "publications.0.title", "languages.0.proficiency", "top_skills.1",
+    }
+    document = build_base_document(inputs, language="en")
+    assert [p.title for p in document.projects] == ["Radar", "Ledger"]
+    assert [(x.language, x.level) for x in document.languages] == [("Dutch", None), ("French", "C2")]
+    for text in (document.plain_text(), str(_payload(document))):
+        assert not any(word in text for word in ("Hidden", "B1", "Fortran"))
+
+    inputs["do_not_disclose"] = {"projects.1.detail"}
+    details = {p.title: p.detail for p in build_base_document(inputs, language="en").projects}
+    assert details == {"Radar": "Hidden A.", "Ledger": None}
+
+
+def test_a_flagged_skill_stays_out_of_every_document(tmp_path: Path) -> None:
+    """FR-106: the normalised skills repeat the stated ones, under another name at times."""
+    from dreamjob.documents.briefing import _profile_summary
+    from dreamjob.documents.consistency import profile_facts
+    from dreamjob.documents.motivation import generate_motivation
+
+    sent: list[str] = []
+
+    class Reader:
+        def complete_json(self, task: str, system: str, user: str, **kwargs: object) -> dict:
+            sent.append(user)
+            return {}
+
+    inputs = _inputs_with(top_skills=["Python", "Fortran", "k8s"], experience=[
+        {"title": "Hidden title", "company": "Acme"},
+    ])
+    inputs["skills"] = [
+        {"raw_label": "Fortran", "normalised_label": "Fortran"},
+        {"raw_label": "kubernetes", "normalised_label": "Kubernetes"},
+        {"raw_label": "Python", "normalised_label": "Python"},
+    ]
+    inputs["do_not_disclose"] = {"top_skills.1", "top_skills.2", "experience.0.title"}
+    generate_motivation(inputs, output_dir=tmp_path, language="en", llm=Reader())
+    for text in (sent[0], _profile_summary(inputs), profile_facts(inputs).corpus):
+        assert "python" in text.lower()
+        assert not any(w in text.lower() for w in ("fortran", "kubernetes", "hidden title"))
+
+
+def test_a_locked_pdf_leaves_the_previous_pair_in_place(tmp_path: Path, monkeypatch) -> None:
+    from dreamjob.documents import templates
+
+    files = [(tmp_path / f"new{s}", tmp_path / f"cv{s}") for s in (".docx", ".pdf")]
+    for new, target in files:
+        new.write_text("new")
+        target.write_text("old")
+    move = templates.os.replace
+
+    def locked(source: Path, target: Path) -> None:
+        if Path(source).name == "cv.pdf":
+            raise PermissionError("open in a viewer")
+        move(source, target)
+
+    monkeypatch.setattr(templates.os, "replace", locked)
+    with pytest.raises(PermissionError):
+        templates._publish(files)
+    assert [target.read_text() for _new, target in files] == ["old", "old"]
+
+
+def test_a_failed_render_leaves_the_previous_cv_in_place(tmp_path: Path, monkeypatch) -> None:
+    from dreamjob.documents.cv_generator import generate_cv
+    from dreamjob.documents.templates import get_template
+
+    folder = tmp_path / "package"
+    ids = seed()
+    generate_cv(_inputs(ids), output_dir=folder, language="en")
+    before = {p.name: p.read_bytes() for p in folder.iterdir()}
+
+    def broken(cv: object, path: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(get_template(None), "render_docx", broken)
+    with pytest.raises(OSError, match="disk full"):
+        generate_cv(_inputs(ids), output_dir=folder, language="nl")
+    assert {p.name: p.read_bytes() for p in folder.iterdir()} == before
+
+
+def test_a_long_run_of_spaces_is_read_once() -> None:
+    import time
+
+    from dreamjob.documents.cv_generator import split_bullets
+
+    started = time.perf_counter()
+    split_bullets("Worked" + " " * 40_000 + "on pipelines.")
+    assert time.perf_counter() - started < 2, "the time grows with the square of the spaces"
+    assert split_bullets("Built it , see page 3.") == ["Built it."]
+    assert split_bullets("Built it (see page 3) fast") == ["Built it fast"]
 
 
 # ---------------------------------------------------------------------------
@@ -1214,3 +1596,74 @@ def test_api_refuses_another_seekers_package() -> None:
     assert other.get(f"/api/applications/{package_id}").status_code == 404
     assert other.get(f"/api/applications/{package_id}/documents/cv_pdf").status_code == 404
     assert other.get("/api/applications/").json()["packages"] == []
+
+
+def test_a_request_refused_as_too_large_is_retried_with_a_shorter_answer() -> None:
+    from dreamjob.documents._llm import MAX_OUTPUT_TOKENS, complete_json
+    from dreamjob.llm.client import RequestTooLarge
+
+    class Groq:
+        def __init__(self) -> None:
+            self.asked: list[int] = []
+
+        def request_token_ceiling(self, task: str) -> int:
+            return 8_000
+
+        def complete_json(self, task: str, system: str, user: str, **kwargs: int) -> dict:
+            self.asked.append(kwargs["max_tokens"])
+            if len(user) // 4 + kwargs["max_tokens"] > 8_000:
+                raise RequestTooLarge("413")
+            return {"ok": True}
+
+    groq = Groq()
+    assert complete_json(groq, "generate.motivation", "", "u" * 20_000) == {"ok": True}
+    assert groq.asked == [MAX_OUTPUT_TOKENS, 2_200]
+    groq = Groq()
+    with pytest.raises(RequestTooLarge):
+        complete_json(groq, "generate.motivation", "", "u" * 28_000)
+    assert len(groq.asked) == 1, "no room for an answer, so no second refusal"
+
+
+def test_a_shorter_answer_that_is_cut_off_still_goes_to_the_chat_model() -> None:
+    from dreamjob.documents._llm import MAX_OUTPUT_TOKENS, complete_json
+    from dreamjob.llm.client import RequestTooLarge, TruncatedResponse
+
+    class Groq:
+        def request_token_ceiling(self, task: str) -> int:
+            return 8_000
+
+        def complete_json(self, task: str, system: str, user: str, **kwargs: object) -> dict:
+            if kwargs["max_tokens"] == MAX_OUTPUT_TOKENS:
+                raise RequestTooLarge("413")
+            if kwargs.get("prefer_strong") is not False:
+                raise TruncatedResponse("cut off")
+            return {"ok": True}
+
+    assert complete_json(Groq(), "generate.motivation", "", "u" * 20_000) == {"ok": True}
+
+
+def test_the_motivation_prompt_carries_the_projects_and_the_cv_skills(tmp_path: Path) -> None:
+    from dreamjob.documents.motivation import generate_motivation
+
+    class Reader:
+        user = ""
+
+        def complete_json(self, task: str, system: str, user: str, **kwargs: object) -> dict:
+            self.user = user
+            return {}
+
+    inputs = _inputs_with(
+        projects=[{"title": "Ledger search", "detail": "RAG with FastAPI and Docker."}, "Radar"],
+        top_skills=["Terraform"],
+        languages=[{"language": "Dutch", "proficiency": "B1"}],
+    )
+    reader = Reader()
+    generate_motivation(inputs, output_dir=tmp_path, language="en", llm=reader)
+    assert "RAG with FastAPI and Docker." in reader.user and "Terraform" in reader.user
+    assert '"Dutch"' in reader.user and '"Radar"' in reader.user
+
+
+def test_a_non_breaking_hyphen_prints_as_a_hyphen() -> None:
+    from dreamjob.documents.pdf_builder import escape
+
+    assert escape("real\u2011time") == "real-time"

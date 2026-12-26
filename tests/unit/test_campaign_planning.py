@@ -1664,3 +1664,12 @@ def test_a_new_campaign_takes_the_default_persona_and_refuses_a_foreign_one(db):
 
     refused = client.post("/api/campaigns", json={**body, "persona_id": foreign["id"]})
     assert refused.status_code == 404
+
+    # A CV read again gives a new version; the campaign is scored on the one it pins.
+    path = f"/api/campaigns/{created.json()['id']}"
+    row = {"version": 2, "sections": {}, "created_at": utcnow()}
+    newer = insert_row("profile_version", {**row, "job_seeker_id": me})
+    theirs = insert_row("profile_version", {**row, "job_seeker_id": other})
+    moved = client.patch(path, json={"profile_version_id": newer})
+    assert moved.json()["profile_version_id"] == newer
+    assert client.patch(path, json={"profile_version_id": theirs}).status_code == 404

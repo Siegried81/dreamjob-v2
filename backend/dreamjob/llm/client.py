@@ -418,26 +418,44 @@ def _is_special_category(key: str) -> bool:
     return bool(_SPECIAL_CATEGORY_RE.search(normalised))
 
 
+def flag_path(path: str) -> str:
+    """One spelling for a profile path: "/sections/projects[0]" is "projects.0".
+
+    The flag is free text, so every reader has to normalise it the same way.
+    """
+    dotted = re.sub(r"\[(\d+)\]", r".\1", path.strip().lower()).replace("/", ".")
+    return dotted.strip(".").removeprefix("sections.")
+
+
 def redact(payload: Any, do_not_disclose: set[str] | None = None) -> Any:
     """Drop do-not-disclose fields (FR-106) and special-category data (FR-127).
 
     Applied to every structure sent to a non-local provider (CR-410).
     """
-    blocked = {k.lower() for k in (do_not_disclose or set())}
+    blocked = {flag_path(k) for k in (do_not_disclose or set())}
 
-    def _clean(node: Any, path: str = "") -> Any:
+    def _clean(node: Any, path: str = "", item: str = "") -> Any:
+        """``path`` skips list positions ("experience.company" is every company);
+        ``item`` keeps them, for a flag on one entry ("projects.0")."""
         if isinstance(node, dict):
             out = {}
             for k, v in node.items():
                 key_path = f"{path}.{k}".strip(".")
-                if k.lower() in blocked or key_path.lower() in blocked:
+                item_path = f"{item}.{k}".strip(".")
+                if {k.lower(), key_path.lower(), item_path.lower()} & blocked:
                     continue
                 if _is_special_category(k):
                     continue
-                out[k] = _clean(v, key_path)
+                # Flags are paths inside the profile's sections, which some
+                # payloads carry one level down.
+                out[k] = _clean(v) if k == "sections" else _clean(v, key_path, item_path)
             return out
         if isinstance(node, list):
-            return [_clean(v, path) for v in node]
+            return [
+                _clean(v, path, f"{item}.{i}")
+                for i, v in enumerate(node)
+                if f"{item}.{i}".lower() not in blocked
+            ]
         return node
 
     return _clean(payload)

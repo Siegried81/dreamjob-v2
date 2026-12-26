@@ -26,7 +26,7 @@ from reportlab.graphics.charts.legends import Legend
 from reportlab.graphics.charts.linecharts import HorizontalLineChart
 from reportlab.graphics.shapes import Drawing, String
 from reportlab.lib import colors
-from reportlab.lib.enums import TA_JUSTIFY
+from reportlab.lib.enums import TA_JUSTIFY, TA_LEFT
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.lib.units import mm
@@ -569,7 +569,8 @@ def label(language: str | None, key: str) -> str:
 
 @dataclass
 class DocumentMeta:
-    """What every page of a generated PDF has to state (FR-331)."""
+    """What a generated PDF states about itself (FR-331), in the footer of every page
+    unless the document goes to an employer."""
 
     title: str
     subtitle: str = ""
@@ -594,6 +595,10 @@ class DocumentMeta:
         return " · ".join(parts)
 
     def footer_line(self) -> str:
+        if not self.seeker_only:
+            # An employer reads this one: a generation stamp says "made by a tool"
+            # and the versions mean nothing to them.  The package row keeps both.
+            return self.prepared_for
         stamp = f"{label(self.language, 'generated_on')} {(self.generated_at or '')[:16]}"
         versions = self.version_line()
         return f"{stamp} · {versions}" if versions else stamp
@@ -697,10 +702,28 @@ def stylesheet(accent: colors.Color = ACCENT) -> dict[str, ParagraphStyle]:
     }
 
 
+def cv_stylesheet(accent: colors.Color = ACCENT) -> dict[str, ParagraphStyle]:
+    """The shared styles, set tighter: a CV has two pages, a briefing has no limit."""
+    tighter: dict[str, dict[str, Any]] = {
+        "title": {"fontSize": 20, "leading": 23, "spaceAfter": 1},
+        "subtitle": {"fontSize": 11, "leading": 14, "spaceAfter": 3},
+        "h1": {"fontSize": 11, "leading": 13, "spaceBefore": 7, "spaceAfter": 1},
+        "h2": {"fontSize": 9.5, "leading": 12, "spaceBefore": 3, "spaceAfter": 1},
+        "body": {"fontSize": 9, "leading": 11.6, "spaceAfter": 2, "alignment": TA_LEFT},
+        "bullet": {"fontSize": 9, "leading": 11.6, "spaceAfter": 1},
+        "note": {"fontName": "Helvetica", "fontSize": 8.5, "leading": 11, "spaceAfter": 2},
+    }
+    return {
+        key: ParagraphStyle(f"{style.name}-cv", parent=style, **tighter.get(key, {}))
+        for key, style in stylesheet(accent).items()
+    }
+
+
 def escape(text: Any) -> str:
     """Paragraph text is model output; the markup characters must not survive."""
     return (
         str(text if text is not None else "")
+        .replace("\u2011", "-")  # the models write it, Helvetica has no glyph for it
         .replace("&", "&amp;")
         .replace("<", "&lt;")
         .replace(">", "&gt;")
@@ -866,6 +889,7 @@ class PdfBuilder:
     def keep_together(self, build: Any) -> None:
         """Run ``build(sub_builder)`` and append its flowables as one block."""
         sub = PdfBuilder(self.meta, accent=self.accent, pagesize=self.pagesize)
+        sub.margin, sub.styles = self.margin, self.styles
         build(sub)
         if sub.story:
             self.story.append(KeepTogether(sub.story))

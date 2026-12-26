@@ -19,15 +19,27 @@ profile, which is what the consistency check then verifies (CR-405, RK-03).
 from __future__ import annotations
 
 import importlib
+import os
 import pkgutil
+import tempfile
+from copy import deepcopy
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from types import ModuleType
 from typing import Any
 
+import pdfplumber
+
 from dreamjob.documents.pdf_builder import DocumentMeta, label, normalise_language
 
 DEFAULT_TEMPLATE = "classic"
+
+#: A recruiter gives a CV two pages; past that, the least relevant text goes.
+MAX_PAGES = 2
+MIN_PROJECTS = 3
+MAX_BULLETS = 4
+#: Positions that keep their full text when the CV is cut to length.
+RECENT_POSITIONS = 3
 
 #: Month abbreviations per content language, so a date range reads naturally
 #: in the language of the opportunity rather than as a bare number.
@@ -58,7 +70,7 @@ def format_period(
 
     left = one(start)
     right = label(lang, "cv_present") if current else one(end)
-    if left and right:
+    if left and right and left != right:
         return f"{left} - {right}"
     return left or right
 
@@ -214,9 +226,10 @@ class CvDocument:
         return label(self.language, SECTION_LABELS.get(section, section))
 
     def entry_sections(self) -> list[tuple[str, list[CvEntry]]]:
+        """The short lists.  Projects carry text, so a template sets them itself."""
         return [
             (key, getattr(self, key))
-            for key in ("certifications", "publications", "projects", "honors",
+            for key in ("certifications", "publications", "honors",
                         "volunteering", "courses")
             if getattr(self, key)
         ]
@@ -249,7 +262,7 @@ class CvDocument:
             chunks += [study.school, study.line(), study.detail or ""]
         chunks += self.skills
         chunks += [lang.line() for lang in self.languages]
-        for _key, entries in self.entry_sections():
+        for entries in (self.projects, *(e for _key, e in self.entry_sections())):
             for entry in entries:
                 chunks += [entry.title, entry.detail or "", entry.date or ""]
         return "\n".join(c for c in chunks if c)
@@ -348,15 +361,97 @@ def get_template(key: str | None) -> ModuleType:
     raise LookupError("No CV template modules found in dreamjob.documents.templates")
 
 
+def _page_count(path: Path) -> int:
+    """Pages of the printed file: the only layout that can be counted without Word."""
+    with pdfplumber.open(str(path)) as pdf:
+        return len(pdf.pages)
+
+
+def _shorten(cv: CvDocument) -> str | None:
+    """Remove one piece, least useful first, and name it; ``None`` when nothing may go.
+
+    Projects arrive most relevant first, so the last one goes.  A position is
+    never removed: a hole in the history costs more than a third page.
+    """
+    for job in reversed(cv.experience):
+        if len(job.bullets) > MAX_BULLETS:
+            return job.bullets.pop()
+    if len(cv.projects) > MIN_PROJECTS:
+        return cv.projects.pop().title
+    for job in reversed(cv.experience[RECENT_POSITIONS:]):
+        if len(job.bullets) > 1:
+            return job.bullets.pop()
+    return cv.projects.pop().title if cv.projects else None
+
+
 def render(
     cv: CvDocument, template_key: str | None, docx_path: Path, pdf_path: Path
 ) -> dict[str, Any]:
-    """Render both formats FR-322 requires and report which template did it."""
+    """Render both formats FR-322 requires and report which template did it.
+
+    A copy of ``cv`` is cut to ``MAX_PAGES``: the caller keeps the whole document,
+    so another template can use what this one had no room for, and gets the list of
+    what was ``left_out``.  When the rest is too long by itself, the last projects
+    and the bullets of older positions go back in and ``pages`` says so: removing
+    them would have gained nothing.
+
+    Trials are printed next to the target and moved there once both files exist:
+    the target may be a CV that is already approved.
+    """
     module = get_template(template_key)
-    docx = module.render_docx(cv, docx_path)
-    pdf = module.render_pdf(cv, pdf_path)
+    pdf_path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=pdf_path.parent) as trials:
+        trial_docx, trial_pdf = Path(trials) / "cv.docx", Path(trials) / "cv.pdf"
+        left_out, pages = _render_cut(module, cv, trial_docx, trial_pdf)
+        _publish([(trial_docx, docx_path), (trial_pdf, pdf_path)])
     return {
         "template": module.TEMPLATE_KEY,
-        "docx_path": str(docx),
-        "pdf_path": str(pdf),
+        "docx_path": str(docx_path),
+        "pdf_path": str(pdf_path),
+        "left_out": left_out,
+        "pages": pages,
     }
+
+
+def _publish(files: list[tuple[Path, Path]]) -> None:
+    """Move new files over the old ones, all or none.
+
+    Windows refuses to replace a file that a viewer holds open, and a package with
+    a new DOCX beside an old PDF would hold two different CVs.
+    """
+    set_aside: list[tuple[Path, Path]] = []
+    try:
+        for new, target in files:
+            if target.exists():
+                old = new.with_name(f"previous-{target.name}")
+                os.replace(target, old)
+                set_aside.append((old, target))
+            os.replace(new, target)
+    except OSError:
+        for old, target in set_aside:
+            os.replace(old, target)
+        raise
+
+
+def _render_cut(
+    module: ModuleType, cv: CvDocument, docx_path: Path, pdf_path: Path
+) -> tuple[list[str], int]:
+    """Print a copy of ``cv``, cut until it fits; what was cut, and the pages left."""
+    cv = deepcopy(cv)
+    left_out: list[str] = []
+    core, core_cuts = None, 0
+    pdf = module.render_pdf(cv, pdf_path)
+    while _page_count(pdf) > MAX_PAGES:
+        if core is None and len(cv.projects) <= MIN_PROJECTS and all(
+            len(job.bullets) <= MAX_BULLETS for job in cv.experience
+        ):
+            core, core_cuts = deepcopy(cv), len(left_out)
+        if not (cut := _shorten(cv)):
+            cv = core
+            del left_out[core_cuts:]
+            pdf = module.render_pdf(cv, pdf_path)
+            break
+        left_out.append(cut)
+        pdf = module.render_pdf(cv, pdf_path)
+    module.render_docx(cv, docx_path)
+    return left_out, _page_count(pdf)

@@ -588,3 +588,69 @@ are now read as the United States.
 
 A source of several pages is `no_matches` only when every page says it is empty.
 An empty second page used to hide a first page that could not be read.
+
+## 2026-12-25: a CV is read as paragraphs and printed on two pages
+
+A PDF CV used to be read one printed line at a time. Every line broken by the
+page width became a job or a school of its own, and a section whose title was not
+in the list was added to the one above. One real two-page CV gave 14 jobs instead
+of 7, no language, no project, and its skills under education. Printed lines are
+now joined when the next word would not have fitted on the line above, and a
+title such as "TECHNICAL STACK & LANGUAGES" opens its section. What a CV lists as
+"learning now" is kept apart from the skills.
+
+This changes what a stored score means: scores and the composite made from a
+profile read before this date rest on the old reading. The profile has to be read
+again, the composite made again, then the opportunities scored again. A campaign
+is scored on the profile version it pins, so an existing one has to be moved to
+the new version and composite first (`PATCH /api/campaigns/{id}`), or a new
+campaign started. Rescoring alone would repeat the old scores.
+
+The generated CV is cut to two pages. The projects closest to the opening come
+first, counted by shared words, or in the order the model gives. Bullets after
+the fourth of a position go first, then the last projects, then the extra bullets
+of older positions, and the CV tab lists what was left out. No sentence is cut in
+the middle. When the rest is too long by itself the CV keeps three projects and
+the bullets of older positions, and the tab says how many pages it has. In the
+"modern" template, skills the side column cannot hold go under the profile. The stored document stays whole. A position
+is never removed.
+The text of a project is always the job seeker's own. The model picks the skills
+that come first; the others follow, and one it calls "Python" is found under
+"Python (pandas, scikit-learn)". Before, a skill it named differently or forgot
+was dropped, and a CV for an AI engineer went out without Python.
+
+When the profile is in the language of the CV, the headline, the summary and the
+bullets are now the job seeker's own too: the model only selects and orders. It
+still rewrites them for another language or when a revision is asked for. On a
+real offer its rewrite turned "Azure" and "CI/CD" into "CI/CD pipelines on
+Azure", and the consistency check cannot see a false claim made of true words.
+
+The CV no longer prints its generation date and data versions in the footer: the
+employer reads it. They stay with the package (FR-331) and on the documents
+written for the job seeker.
+
+The motivation prompt was about 11,400 tokens and Groq's free tier refuses more
+than 8,000, so that document was never written by the model there. The motivation
+and briefing prompts now carry the advert once instead of twice, and no longer
+the score workings, the ids or the empty fields. When Groq still answers "too
+large", because it also counts a varying share of `max_tokens`, the request is
+sent once more with a shorter answer allowed. The motivation prompt also carries the projects and the CV's own
+skill list: without them it listed Docker, FastAPI and RAG as gaps for a profile
+whose projects use all three.
+
+## 2026-12-26: "do not disclose" flags are honoured in every model call
+
+A flag on one project, job or language ("projects.0") hid it in the CV but not in
+what the model received: the redaction looked it up as "projects[0]", or without
+its position. A flag on a field such as "contact.address" was also missed when
+the profile was sent one level down, under "sections", as the composite does.
+Both redaction functions now match these flags, and the item is removed.
+"experience.company" still means the company of every job, in the CV too, where
+it used to match nothing. The CV is built from the redacted profile, so the level
+of a language or the title of a publication can be flagged as well, and a flagged
+skill no longer comes back through the normalised skills. The motivation, the
+briefing and the consistency check read the same filtered profile; the briefing
+prompt was not filtered at all.
+
+A flag names a position, not an item. Reading a CV again can change the order of
+the jobs or projects, so flags on one item have to be checked after an import.

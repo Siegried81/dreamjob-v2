@@ -763,6 +763,11 @@ def regenerate_cv_only(
     notes.setdefault("history", []).append(
         {"at": utcnow(), "action": "retemplate", "template": rendered["template"]}
     )
+    notes["cv"] = {
+        **(notes.get("cv") or {}),
+        "left_out": rendered["left_out"],
+        "pages": rendered["pages"],
+    }
     return repo.update_package(
         package_id,
         job_seeker_id,
