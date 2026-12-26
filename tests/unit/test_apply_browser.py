@@ -524,6 +524,46 @@ def test_browser_lists_the_selection_with_its_package_and_contact(client, world)
     assert row["has_email"] is True
 
 
+def test_a_package_being_written_shows_as_such_everywhere(client, world):
+    from dreamjob.api.routers.applications import delete_package
+    from dreamjob.documents import package as package_module
+    from fastapi import HTTPException
+
+    oid = world["opportunity_id"]
+    with package_module.generating(oid):
+        assert client.get("/api/apply/browser").json()["rows"][0]["state"] == "generating"
+        detail = client.get(f"/api/apply/{oid}").json()
+        assert detail["state"] == "generating" and detail["package"]["generating"] is True
+        seeker = type("Seeker", (), {"id": world["seeker_id"]})()
+        with pytest.raises(HTTPException) as refused:
+            delete_package(world["package_id"], seeker)
+        assert refused.value.status_code == 409
+    assert client.get("/api/apply/browser").json()["rows"][0]["state"] == "approved"
+
+
+def test_generation_progress_is_read_from_the_job(client, world):
+    from dreamjob.db.connection import insert_row, utcnow
+    from dreamjob.pipeline import apply_packages
+
+    def job(seeker_id: str) -> str:
+        return insert_row(
+            "job_run",
+            {"kind": apply_packages.JOB_KIND, "job_seeker_id": seeker_id, "status": "done",
+             "progress_done": 2, "progress_total": 2, "error_count": 1,
+             "last_error": "x: no font", "created_at": utcnow()},
+        )
+
+    body = client.get(f"/api/apply/packages/jobs/{job(world['seeker_id'])}").json()
+    assert (body["running"], body["done"], body["total"], body["errors"]) == (False, 2, 2, 1)
+
+    other = insert_row(
+        "job_seeker",
+        {"email": "other@example.test", "display_name": "Other",
+         "created_at": utcnow(), "updated_at": utcnow()},
+    )
+    assert client.get(f"/api/apply/packages/jobs/{job(other)}").status_code == 404
+
+
 def test_browser_filters_and_pages(client, world):
     assert client.get("/api/apply/browser", params={"filters": "generated"}).json()["total"] == 1
     assert (

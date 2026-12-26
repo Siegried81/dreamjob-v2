@@ -54,6 +54,7 @@ export default function PackageDetail({
   sendResult,
   sendError,
   onDismissSend,
+  generating,
   onGenerate,
   onSave,
   onRegenerate,
@@ -81,6 +82,21 @@ export default function PackageDetail({
     setSubject(pkg?.email_subject || '')
     setBody(pkg?.email_body || '')
   }, [pkg?.id, pkg?.updated_at, pkg?.email_subject, pkg?.email_body])
+
+  // The row exists before its documents do. Showing it would offer an empty
+  // email to edit and a second generation to start.
+  if (generating || pkg?.generating) {
+    return (
+      <div className="card phase-4 phase-edge">
+        <Header pkg={pkg} row={row} generating />
+        <div className="empty" style={{ padding: '32px 20px' }} role="status">
+          <span className="spinner" />
+          <h3>The four documents are being written</h3>
+          <p>This takes a few minutes. They appear here when all four are ready.</p>
+        </div>
+      </div>
+    )
+  }
 
   // Nothing generated yet (or generated and since gone): the honest screen is
   // an invitation to generate rather than five empty tabs.
@@ -456,11 +472,11 @@ export default function PackageDetail({
  * The header reads whichever of the flat package preview or a list row it has,
  * so the pane paints the moment a row is clicked rather than flashing empty.
  */
-function Header({ pkg, row }) {
+function Header({ pkg, row, generating = false }) {
   const title = pkg?.opportunity_title || row?.title || row?.opportunity_title || 'Untitled role'
   const company = pkg?.company_name || row?.company_name || row?.company?.name || 'Unknown company'
   const kind = pkg?.opportunity_kind ?? row?.kind
-  const status = pkg?.status ?? row?.package_status
+  const status = generating ? null : (pkg?.status ?? row?.package_status)
 
   return (
     <div className="card-header">

@@ -304,7 +304,21 @@ def generate_package(
     not raise: it blocks approval and is reported in ``blockers`` so the screen
     can show it (FR-322, NFR-206, RK-03).
     """
-    opts = options or Options()
+    # Held from before the "already complete?" test to after the last write, so
+    # a second click finds either the run in progress or its finished package.
+    with package_module.generating(opportunity_id):
+        return _generate_package(
+            job_seeker_id, opportunity_id, regenerate, options or Options(), actor
+        )
+
+
+def _generate_package(
+    job_seeker_id: str,
+    opportunity_id: str,
+    regenerate: bool,
+    opts: Options,
+    actor: str | None,
+) -> PackageResult:
     inputs = repo.generation_inputs(job_seeker_id, opportunity_id)
     if inputs is None:
         raise GenerationError(f"Opportunity {opportunity_id} not found for this job seeker")
@@ -964,6 +978,11 @@ def _generate_one(
             job_seeker_id, opportunity_id, regenerate=regenerate, options=opts, actor=actor
         )
         return result.as_dict()
+    except package_module.GenerationInProgress:
+        # Not a failure, and the other run owns the selection status.
+        return PackageResult(
+            opportunity_id=opportunity_id, package_id=None, status="in_progress"
+        ).as_dict()
     except Exception as exc:  # noqa: BLE001 - one bad package must not stop the batch
         log.exception("Package generation failed for opportunity %s", opportunity_id)
         apply_repo.set_selection_status(job_seeker_id, opportunity_id, "failed")

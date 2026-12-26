@@ -27,7 +27,10 @@ what will be sent to whom, which is written to the audit trail (NFR-702).
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterable
+import shutil
+import threading
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -74,6 +77,10 @@ DOWNLOADABLE: dict[str, str] = {
 
 class GenerationError(RuntimeError):
     """The package could not be generated from the data available."""
+
+
+class GenerationInProgress(GenerationError):
+    """Another run is already writing the package for this opportunity."""
 
 
 class NotApprovable(RuntimeError):
@@ -155,6 +162,50 @@ def package_dir(job_seeker_id: str, package_id: str) -> Path:
     return directory
 
 
+#: Opportunities being written right now, and the thread writing each.
+#: shortcut: one server process, move to a database lock if the API runs several.
+_writing: dict[str, int] = {}
+_writing_lock = threading.Lock()
+
+
+def is_generating(opportunity_id: str) -> bool:
+    """Whether its documents are being written at this moment."""
+    return opportunity_id in _writing
+
+
+def refuse_while_writing(package: dict[str, Any]) -> None:
+    """Stop a change that the end of the run would silently overwrite."""
+    if is_generating(package["opportunity_id"]):
+        raise GenerationInProgress(
+            "The documents for this opportunity are being written; wait for that to finish."
+        )
+
+
+@contextmanager
+def generating(opportunity_id: str) -> Iterator[None]:
+    """Hold one opportunity for the length of a generation.
+
+    A second run would pay for the same model calls and overwrite the first
+    one's files.  The thread that holds it may enter again: the Apply Browser
+    holds it around several calls to :func:`generate`.  It lives in memory so
+    that a killed process leaves no opportunity locked.
+    """
+    me = threading.get_ident()
+    with _writing_lock:
+        owner = _writing.get(opportunity_id)
+        if owner not in (None, me):
+            raise GenerationInProgress(
+                "The documents for this opportunity are already being written; "
+                "wait for that run to finish."
+            )
+        _writing[opportunity_id] = me
+    try:
+        yield
+    finally:
+        if owner is None:
+            del _writing[opportunity_id]
+
+
 def generate(
     job_seeker_id: str,
     opportunity_id: str,
@@ -164,6 +215,37 @@ def generate(
     actor: str | None = None,
 ) -> dict[str, Any]:
     """Produce (or regenerate) the four artefacts for one opportunity."""
+    with generating(opportunity_id):
+        fresh = repo.latest_for_opportunity(job_seeker_id, opportunity_id) is None
+        try:
+            return _generate(job_seeker_id, opportunity_id, options, package_id, actor)
+        except Exception:
+            if fresh:
+                _drop_unwritten(job_seeker_id, opportunity_id)
+            raise
+
+
+def _drop_unwritten(job_seeker_id: str, opportunity_id: str) -> None:
+    """Remove what a failed first generation left: an empty row, stray files.
+
+    The row is created first because the files are stored under its id.  Kept
+    after a failure, it reads as a draft with no documents, and the files
+    already rendered have no path on it for a later delete to find.
+    """
+    package = repo.latest_for_opportunity(job_seeker_id, opportunity_id)
+    if package is None or any(package.get(column) for column in ARTIFACT_PATH_COLUMNS):
+        return
+    if repo.delete_package(package["id"], job_seeker_id):
+        shutil.rmtree(package_dir(job_seeker_id, package["id"]), ignore_errors=True)
+
+
+def _generate(
+    job_seeker_id: str,
+    opportunity_id: str,
+    options: GenerationOptions | None,
+    package_id: str | None,
+    actor: str | None,
+) -> dict[str, Any]:
     options = options or GenerationOptions()
     inputs = repo.generation_inputs(job_seeker_id, opportunity_id)
     if inputs is None:
@@ -463,6 +545,7 @@ def edit(job_seeker_id: str, package_id: str, changes: dict[str, Any]) -> dict[s
         return None
     if package["status"] == "sent":
         raise GenerationError("A sent package can no longer be edited")
+    refuse_while_writing(package)
     if allowed.get("contact_id") and not contact_repo.contact_owned_by(
         job_seeker_id, allowed["contact_id"]
     ):
@@ -576,6 +659,16 @@ def approve(
     approvable: list[str] = []
     for package in packages:
         blockers = approval_blockers(package)
+        if is_generating(package["opportunity_id"]):
+            # Here and not in ``approval_blockers``: the run reads those for its
+            # own result while it still holds the opportunity.
+            blockers.append(
+                {
+                    "kind": "status",
+                    "detail": "Its documents are being written.",
+                    "overridable": False,
+                }
+            )
         hard = [b for b in blockers if not b["overridable"]]
         soft = [b for b in blockers if b["overridable"]]
         if hard or (soft and not (override_reason or "").strip()):
@@ -655,6 +748,7 @@ def discard(job_seeker_id: str, package_id: str, *, actor: str, reason: str | No
         return False
     if package["status"] == "sent":
         raise GenerationError("A sent package cannot be discarded")
+    refuse_while_writing(package)
     repo.discard_package(package_id, job_seeker_id)
     repo.record_audit(
         job_seeker_id,
@@ -730,6 +824,7 @@ def preview(package: dict[str, Any]) -> dict[str, Any]:
     view["attachments"] = [Path(p).name for p in dispatch_attachments(package, strict=False)]
     view["never_sent"] = sorted(seeker_only_documents(package))
     view["blockers"] = approval_blockers(package)
+    view["generating"] = is_generating(package["opportunity_id"])
     view["generation"] = {
         key: notes.get(key) for key in ("cv", "briefing", "motivation", "email", "degradation")
     }
@@ -754,6 +849,7 @@ def regenerate_cv_only(
     package = repo.get_package(package_id, job_seeker_id)
     if package is None:
         return None
+    refuse_while_writing(package)
     notes = dict(package.get("generation_notes") or {})
     if not notes.get("cv_document"):
         return None

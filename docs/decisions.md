@@ -654,3 +654,19 @@ prompt was not filtered at all.
 
 A flag names a position, not an item. Reading a CV again can change the order of
 the jobs or projects, so flags on one item have to be checked after an import.
+
+## 2026-12-26: one generation at a time per opportunity
+
+The package row is created before its documents, because the files are stored
+under its id. For a few minutes the Apply Browser showed that empty row as a
+"Draft" and offered to generate it again, which paid for the same model calls
+twice. A row being written now has its own state, `generating`. A second run
+skips it, and approving, editing, re-templating, discarding, deleting and
+sending are refused until the run ends, since its last write would undo them.
+
+The list of what is being written lives in memory: a killed process leaves
+nothing locked. It covers one server process, which is how the app runs. With
+several, it has to become a lock in the database.
+
+A first generation that fails before any document is stored removes its row and
+its files, so the opportunity goes back to "Nothing generated".

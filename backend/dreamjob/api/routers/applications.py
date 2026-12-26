@@ -208,6 +208,8 @@ async def generate(
                     package_module.generate, seeker.id, opportunity_id, options,
                     actor=seeker.email,
                 )
+            except package_module.GenerationInProgress:
+                pass  # Another run is writing it; that is not a failure of this one.
             except Exception as exc:  # noqa: BLE001 - one failure must not stop the batch
                 ctx.record_error(f"{opportunity_id}: {exc}")
             ctx.progress(index + 1, len(ids), defer=True)
@@ -264,7 +266,12 @@ def set_cv_template(
 ) -> dict[str, Any]:
     """Re-render the same facts in another template - no model call (FR-322)."""
     _owned(package_id, seeker.id)
-    updated = package_module.regenerate_cv_only(seeker.id, package_id, template=payload.template)
+    try:
+        updated = package_module.regenerate_cv_only(
+            seeker.id, package_id, template=payload.template
+        )
+    except GenerationError as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
     if updated is None:
         raise HTTPException(
             status.HTTP_409_CONFLICT, "This package has no generated CV to re-render"
@@ -439,6 +446,10 @@ def delete_package(
             status.HTTP_409_CONFLICT,
             "a sent package is kept as a dispatch record; discard it instead",
         )
+    try:
+        package_module.refuse_while_writing(package)
+    except GenerationError as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
     if not repo.delete_package(package_id, seeker.id):
         raise HTTPException(
             status.HTTP_409_CONFLICT,

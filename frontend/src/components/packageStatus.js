@@ -32,6 +32,7 @@ export const PACKAGE_STATUS_LABEL = {
 /** The Apply Browser's finer-grained row states, in the order work moves. */
 export const STATE_LABEL = {
   not_generated: 'Nothing generated',
+  generating: 'Being written',
   draft: 'Draft',
   approved: 'Approved',
   dry_run: 'Assembled, not sent',
@@ -41,6 +42,7 @@ export const STATE_LABEL = {
 
 export const STATE_TONE = {
   not_generated: undefined,
+  generating: 'info',
   draft: undefined,
   approved: 'ok',
   dry_run: 'warn',
@@ -99,6 +101,19 @@ export const DOCUMENT_LABEL = {
 
 export function isSpeculative(pkg) {
   return (pkg?.opportunity_kind ?? pkg?.kind) === 'speculative'
+}
+
+/**
+ * Whether "generate what is missing" should take this row. A run cut short by a
+ * restart leaves a draft without all four; the server completes it.
+ */
+export function needsGenerating(row) {
+  if (row.state === 'generating') return false
+  if (!row.package_id) return true
+  return (
+    row.state === 'draft' &&
+    !(row.has_cv && row.has_briefing && row.has_motivation && row.has_email)
+  )
 }
 
 /** NFR-206: a leak, an objection or a missing document cannot be overridden. */
@@ -167,6 +182,7 @@ export function errorText(error) {
  * package preview, because both routes feed the same modal.
  */
 export function isSendable(row) {
+  if (row?.generating || row?.state === 'generating') return false
   const status = row?.package_status ?? row?.status
   const email = row?.contact_email ?? row?.contact?.email
   const objected = row?.contact_objected ?? row?.contact?.objected

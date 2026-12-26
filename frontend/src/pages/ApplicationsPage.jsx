@@ -36,6 +36,7 @@ import {
   ConsistencyBadge,
   PACKAGE_STATUS_LABEL,
   PACKAGE_STATUS_TONE,
+  StateBadge,
   canApprove,
   documentName,
   hardBlockers,
@@ -110,7 +111,9 @@ export default function ApplicationsPage() {
   const byId = useMemo(() => Object.fromEntries(packages.map((p) => [p.id, p])), [packages])
   /* --- Generation (FR-321) ------------------------------------------------ */
 
-  const madeSoFar = gen ? Math.max(0, packages.length - gen.base) : 0
+  // A row being written does not count as made yet.
+  const written = packages.filter((p) => !p.generating).length
+  const madeSoFar = gen ? Math.max(0, written - gen.base) : 0
 
   // A batch started on the Opportunities screen arrives as navigation state.
   // Once the list has loaded, take up the same watch the local path uses, then
@@ -119,7 +122,7 @@ export default function ApplicationsPage() {
     if (!data || pendingGen.current == null) return
     const expected = pendingGen.current
     pendingGen.current = null
-    setGen({ expected, base: packages.length, startedAt: Date.now() })
+    setGen({ expected, base: written, startedAt: Date.now() })
     navigate(location.pathname, { replace: true, state: null })
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [data])
@@ -138,6 +141,15 @@ export default function ApplicationsPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [gen?.startedAt, gen?.expected])
 
+  // A batch started on another screen has no watch here, only rows being written.
+  const writing = packages.some((p) => p.generating)
+  useEffect(() => {
+    if (gen || !writing) return undefined
+    const timer = setInterval(reload, POLL_MS)
+    return () => clearInterval(timer)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [Boolean(gen), writing])
+
   useEffect(() => {
     if (gen && madeSoFar >= gen.expected) setGen(null)
   }, [gen, madeSoFar])
@@ -151,7 +163,7 @@ export default function ApplicationsPage() {
         reload()
       } else {
         // NFR-502: a batch runs as a job; this screen watches it by its output.
-        setGen({ expected: res.count, base: packages.length, startedAt: Date.now() })
+        setGen({ expected: res.count, base: written, startedAt: Date.now() })
       }
     } catch (e) {
       setActionError(e)
@@ -469,10 +481,14 @@ export default function ApplicationsPage() {
                     <span className="apl-row-title">{p.opportunity_title || 'Untitled role'}</span>
                     <span className="small muted">{p.company_name || 'Unknown company'}</span>
                     <span className="row row-wrap" style={{ gap: 5, marginTop: 4 }}>
-                      <Badge tone={PACKAGE_STATUS_TONE[p.status]}>
-                        {PACKAGE_STATUS_LABEL[p.status] || p.status}
-                      </Badge>
-                      {p.consistency_status !== 'pass' && (
+                      {p.generating ? (
+                        <StateBadge state="generating" />
+                      ) : (
+                        <Badge tone={PACKAGE_STATUS_TONE[p.status]}>
+                          {PACKAGE_STATUS_LABEL[p.status] || p.status}
+                        </Badge>
+                      )}
+                      {!p.generating && p.consistency_status !== 'pass' && (
                         <ConsistencyBadge status={p.consistency_status} />
                       )}
                       {p.opportunity_kind === 'speculative' && (

@@ -41,6 +41,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from dreamjob.config import get_settings
 from dreamjob.db.repositories import contacts as contacts_repo
 from dreamjob.db.repositories import dispatch as repo
+from dreamjob.documents.package import is_generating
 from dreamjob.mail import composer
 from dreamjob.mail.base import (
     MailBackend,
@@ -448,6 +449,9 @@ def _send_package_locked(
     package = repo.package_for_dispatch(package_id, job_seeker_id)
     if package is None:
         raise SendRefused("No such application package for this job seeker.")
+    if is_generating(package["opportunity_id"]):
+        # The approval was for the CV that this run is replacing on disk.
+        raise SendRefused("The documents of this package are being written again; approve it after.")
     if require_approval and package.get("status") != "approved":
         raise SendRefused(
             f"Package {package_id} is {package.get('status')!r}. FR-324 requires the job seeker "

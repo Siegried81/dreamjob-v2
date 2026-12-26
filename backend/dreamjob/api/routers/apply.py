@@ -46,7 +46,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
-from dreamjob.api.deps import CurrentSeeker, current_seeker
+from dreamjob.api.deps import CurrentSeeker, current_seeker, owned_or_404
 from dreamjob.db.repositories import applications as packages_repo
 from dreamjob.db.repositories import apply as apply_repo
 from dreamjob.db.repositories import contacts as contact_repo
@@ -84,6 +84,7 @@ ARTEFACTS: dict[str, str] = {
 #: Where a row is in the pipeline, in the order the job seeker moves through it.
 STATES: tuple[str, ...] = (
     "not_generated",
+    "generating",
     "draft",
     "approved",
     "dry_run",
@@ -189,8 +190,12 @@ def _state(row: dict[str, Any], dry_run_packages: set[str]) -> str:
 
     ``dry_run`` sits between ``approved`` and ``sent`` on purpose: a message
     that was assembled and withheld is further along than one that is merely
-    approved, and it is emphatically not sent.
+    approved, and it is emphatically not sent.  ``generating`` comes first: the
+    row exists before its documents do, and it is not a draft until they are
+    written.
     """
+    if package_module.is_generating(row["opportunity_id"]):
+        return "generating"
     package_status = row.get("package_status")
     if not row.get("package_id"):
         return "not_generated"
@@ -622,6 +627,8 @@ async def generate_packages(
                 await asyncio.to_thread(
                     _generate_one, seeker.id, opportunity_id, options, actor=seeker.email
                 )
+            except package_module.GenerationInProgress:
+                pass  # Another run is writing it; that is not a failure of this one.
             except Exception as exc:  # noqa: BLE001 - one failure must not stop the batch
                 ctx.record_error(f"{opportunity_id}: {exc}")
             ctx.progress(index + 1, len(ids), defer=True)
@@ -630,6 +637,19 @@ async def generate_packages(
 
     await runner.start(job_id, worker)
     return {"job_id": job_id, "kind": "apply_generation", "count": len(ids)}
+
+
+@router.get("/packages/jobs/{job_id}")
+def generation_progress(
+    job_id: str, seeker: CurrentSeeker = Depends(current_seeker)
+) -> dict[str, Any]:
+    """How far a batch has got, read from the job rather than guessed from rows.
+
+    A row appears before its documents and a failed one never does, so counting
+    rows ends the wait too early or never (NFR-502).
+    """
+    owned_or_404("job_run", job_id, seeker.id)
+    return apply_packages.progress(job_id) or {}
 
 
 # ---------------------------------------------------------------------------
@@ -823,6 +843,7 @@ def get_application(
         "advisories": _recipient_advisories(row),
         "state": _state(
             {
+                "opportunity_id": opportunity_id,
                 "package_id": package["id"],
                 "package_status": package.get("status"),
                 "dispatched_at": (latest or {}).get("sent_at"),

@@ -51,6 +51,7 @@ export const applyApi = {
 
   /** FR-321: the four artefacts, as a resumable job. */
   generate: (body) => api.post('/apply/packages/generate', body),
+  generationJob: (jobId) => api.get(`/apply/packages/jobs/${jobId}`),
 
   /** FR-324: the job seeker's own edits to the email. */
   editEmail: (opportunityId, body) => api.put(`/apply/${opportunityId}/email`, body),
