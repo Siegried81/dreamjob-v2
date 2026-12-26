@@ -646,7 +646,8 @@ Four artefacts per selected opportunity:
 
 CVs are produced in DOCX and PDF from configurable templates, in the language of
 the opportunity (nl / fr / en / de), **including the photo** where the job seeker
-has one and has not marked it do-not-disclose.
+has one and has not marked it do-not-disclose. The PDF is cut to two pages, the
+projects furthest from the opening first; positions always stay.
 
 **The factual-consistency check (FR-322, RK-03) gates approval.** Claims are
 extracted and matched against profile facts. The date, employer and title checks

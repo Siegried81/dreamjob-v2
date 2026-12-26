@@ -271,10 +271,21 @@ export function CvPanel({
 
         <span className="muted">Tailoring</span>
         <span>
-          {cv.tailored_by_llm ? 'Rewritten for this role' : 'Straight from the profile'}
-          {cv.dropped_positions?.length > 0 && (
+          {cv.tailored_by_llm ? 'Tailored to this role' : 'Straight from the profile'}
+          {cv.shortened_positions?.length > 0 && (
             <span className="small muted">
-              · {cv.dropped_positions.length} positions left out of this version
+              · {cv.shortened_positions.length} older positions cut to a title and dates
+            </span>
+          )}
+          {cv.left_out?.length > 0 && (
+            <span className="small muted">
+              · Left out to stay on two pages: {cv.left_out.join('; ')}
+            </span>
+          )}
+          {cv.pages > 2 && (
+            <span className="small muted">
+              · Still {cv.pages} pages: shorten the summary, recent jobs or certifications in
+              your profile
             </span>
           )}
         </span>

@@ -59,9 +59,9 @@ from pathlib import Path
 from typing import Any
 
 from dreamjob.db.connection import utcnow
-from dreamjob.documents._llm import complete_json
+from dreamjob.documents._llm import complete_json, opening_blob
 from dreamjob.documents.consistency import fold
-from dreamjob.documents.cv_generator import Disclosure
+from dreamjob.documents.cv_generator import PROJECT_EXCERPT_CHARS, Disclosure, _entries
 from dreamjob.documents.pdf_builder import (
     PdfBuilder,
     cover_page,
@@ -640,7 +640,17 @@ def _llm_content(
         "summary": sections.get("summary"),
         "experience": sections.get("experience"),
         "education": sections.get("education"),
-        "skills": [s.get("normalised_label") for s in inputs.get("skills") or []],
+        "languages": sections.get("languages"),
+        # Without the projects and the CV's own skill list, the model reports a
+        # skill the job seeker has as a gap.
+        "projects": [
+            {"title": project.title, "about": (project.detail or "")[:PROJECT_EXCERPT_CHARS]}
+            for project in _entries(sections, "projects", Disclosure())
+        ],
+        "skills": list(dict.fromkeys([
+            *(sections.get("top_skills") or []),
+            *(s.get("normalised_label") for s in inputs.get("skills") or []),
+        ])),
         "composite": {key: composite.get(key) for key in composite_keys},
         "dream_job_model": {
             key: dream.get(key)
@@ -676,11 +686,7 @@ def _llm_content(
         user,
         untrusted={
             "company": json.dumps(company, ensure_ascii=False, default=str)[:20_000],
-            "opening": json.dumps(
-                {"opportunity": opportunity, "vacancy": inputs.get("vacancy") or {}},
-                ensure_ascii=False,
-                default=str,
-            )[:15_000],
+            "opening": opening_blob(inputs),
         },
         entity_type="opportunity",
         entity_id=opportunity.get("id"),

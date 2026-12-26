@@ -22,7 +22,8 @@ import logging
 import re
 import zipfile
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
@@ -91,6 +92,50 @@ _CV_HEADERS: dict[str, str] = {
     "courses": "courses",
 }
 
+#: Words that name a section inside a longer heading ("TECHNICAL STACK &
+#: LANGUAGES", "AI PROJECTS - ACADEMY, 2026").  Read in this order: a combined
+#: skills and languages block is a skills block whose language line is labelled.
+_HEADER_WORDS: tuple[tuple[str, str], ...] = (
+    ("projects", "projects"),
+    ("programming", "top_skills"),
+    ("skills", "top_skills"),
+    ("stack", "top_skills"),
+    ("competencies", "top_skills"),
+    ("experience", "experience"),
+    ("education", "education"),
+    ("certifications", "certifications"),
+    ("publications", "publications"),
+    ("languages", "languages"),
+)
+#: Words that may follow the section's own: "SKILLS SUMMARY", "AI PROJECTS 2026".
+_HEADER_TAIL_RE = re.compile(
+    r"(\s+(summary|overview|background|highlights|profile|history|set|tools|\d{4}))+$"
+)
+
+#: A skills category that says what is being learned is not a skill yet.
+#: The whole label has to say so: "Machine Learning:" is a skill.
+_LEARNING_RE = re.compile(
+    r"((currently|now|still)\s+)?(learning|studying)(\s+(now|currently|next))?"
+    r"|in progress|en cours( d.apprentissage)?",
+    re.IGNORECASE,
+)
+_LANGUAGE_LEAD_RE = re.compile(r"^(languages?|langues?|talen|sprachen)\b", re.IGNORECASE)
+#: Enough spoken languages to tell "Languages: French" from "Languages: Python".
+_SPOKEN_RE = re.compile(
+    r"\b(english|french|dutch|german|spanish|italian|portuguese|arabic|"
+    r"russian|polish|turkish|romanian|ukrainian|greek|hungarian|bulgarian|czech|"
+    r"croatian|serbian|albanian|swedish|danish|norwegian|finnish|luxembourgish|"
+    r"chinese|mandarin|japanese|korean|hindi|urdu|persian|farsi|hebrew|"
+    r"vietnamese|swahili|lingala|catalan|arabe|russe|polonais|turc|roumain|"
+    r"portugais|chinois|grec|"
+    r"anglais|fran[cç]ais|n[ée]erlandais|allemand|espagnol|italien|"
+    r"engels|frans|nederlands|duits|spaans|englisch|franz[öo]sisch|deutsch)\b",
+    re.IGNORECASE,
+)
+
+# "Role - Employer" written with a spaced long dash.
+_DASH_SEP = re.compile(r"\s+[\u2013\u2014]\s+")
+
 # A CV separates the fields of an entry with a padded middot; an unpadded one
 # belongs to the field itself ("Business Unit Manager · Enterprise Content
 # Management"), which is why the padded form is tried first.
@@ -145,17 +190,19 @@ def _docx_paragraph_line(para: Any) -> CvLine | None:
                 break
             bold_lead = f"{bold_lead} {run.text.strip()}".strip()
     all_bold = bool(runs) and all(r.bold for r in runs)
-    is_bullet = "list" in style.lower() or text[0] in "-–—•*"
+    is_bullet = "list" in style.lower() or text[0] in "-–—•*▪●◦‣·"
     # A CV heading is a short, fully emphasised, upper-case line.
     is_heading = (
         not is_bullet
         and all_bold
-        and len(text) <= 48
         and "\t" not in text
-        and (text == text.upper() or style.lower().startswith("heading"))
+        and (
+            (len(text) <= 48 and style.lower().startswith("heading"))
+            or _is_upper_heading(text)
+        )
     )
     return CvLine(
-        text=re.sub(r"^[-–—•*]\s*", "", text),
+        text=re.sub(r"^[-–—•*▪●◦‣·]\s*", "", text),
         is_heading=is_heading,
         is_bullet=is_bullet,
         lead=bold_lead,
@@ -212,47 +259,178 @@ def extract_docx_photo(path: Path) -> bytes | None:
 # ---------------------------------------------------------------------------
 
 
+@dataclass
+class _PdfLine:
+    """One printed line, with the geometry that says whether it was wrapped."""
+
+    text: str
+    size: float
+    lead: str       # the bold words it opens with
+    tail: str       # what follows them
+    bold: bool      # any bold word at all
+    top: float
+    right: float
+    first_word: float
+    tabbed: bool    # a wide gap inside it: something is set at the right margin
+    page: int
+
+
+#: Baselines closer than this are one line: a tag set in a smaller font on the
+#: title's line sits slightly lower than the title.
+_SAME_LINE_PT = 3.0
+#: Leading, in font sizes, above which a line starts a new paragraph.
+_WRAP_LEADING = 1.4
+_BULLET_RE = re.compile(r"^[-–—•*▪●◦‣·]\s+")
+
+
+def _wide_gap(group: list[dict]) -> int | None:
+    """Where text set at the right margin starts, usually the dates of an entry."""
+    wide = [
+        i for i, (a, b) in enumerate(pairwise(group), start=1)
+        if b["x0"] - a["x1"] > 2 * float(a["size"])
+    ]
+    return wide[-1] if wide else None
+
+
+def _page_lines(words: list[dict], page: int) -> list[_PdfLine]:
+    """The printed lines of a page, with the geometry plain text extraction drops."""
+    groups: list[list[dict]] = []
+    for word in sorted(words, key=lambda w: w["top"]):
+        if groups and word["top"] - groups[-1][0]["top"] <= _SAME_LINE_PT:
+            groups[-1].append(word)
+        else:
+            groups.append([word])
+    out: list[_PdfLine] = []
+    for group in groups:
+        group.sort(key=lambda w: w["x0"])
+        text = " ".join(w["text"] for w in group).strip()
+        # PDF text layers carry stray single glyphs (a rendered tab,
+        # a bullet artefact); they carry no content.
+        if len(text) < 2:
+            continue
+        gap = _wide_gap(group)
+        if gap is not None:
+            right = " ".join(w["text"] for w in group[gap:])
+            if re.search(r"\b(19|20)\d{2}\b", right):
+                # A tab, as a Word CV has there; ``_split_dates`` reads both.
+                text = " ".join(w["text"] for w in group[:gap]) + "\t" + right
+        flags = ["bold" in str(w.get("fontname", "")).lower() for w in group]
+        split = next((i for i, flag in enumerate(flags) if not flag), len(flags))
+        out.append(
+            _PdfLine(
+                text=text,
+                size=round(max(float(w["size"]) for w in group), 2),
+                lead=" ".join(w["text"] for w in group[:split]),
+                tail=" ".join(w["text"] for w in group[split:]),
+                bold=any(flags),
+                top=float(group[0]["top"]),
+                right=float(group[-1]["x1"]),
+                first_word=float(group[0]["x1"]) - float(group[0]["x0"]),
+                tabbed=gap is not None,
+                page=page,
+            )
+        )
+    return out
+
+
+def _is_wrapped(previous: _PdfLine, line: _PdfLine, margin: float) -> bool:
+    """Whether ``line`` is the rest of ``previous``, broken only by the page width.
+
+    The test is the typesetter's own: the first word of the second line would
+    not have fitted at the end of the first.  A line that opens a bullet or a
+    bold title never continues, and neither does the text under a title line or
+    under a line that ends with a date at the right margin.
+    """
+    dated = previous.tabbed or _TRAILING_RANGE_RE.search(previous.text)
+    if dated or _BULLET_RE.match(line.text):
+        return False
+    title = bool(previous.lead) and not previous.tail
+    if title != (bool(line.lead) and not line.tail) or (line.lead and not title):
+        return False
+    if _is_upper_heading(previous.text) or abs(previous.size - line.size) > 1.5:
+        return False
+    space = 0.3 * previous.size
+    if previous.right + space + line.first_word + 1.0 < margin:
+        return False
+    if previous.page != line.page:
+        return line.text[:1].islower()
+    return line.top - previous.top <= _WRAP_LEADING * previous.size
+
+
+def _join_wrapped(lines: list[_PdfLine], page_width: float) -> list[_PdfLine]:
+    """Paragraphs, not printed lines: a wrapped sentence is one piece of text."""
+    # A page of short lines has no line that reaches the margin to measure it by.
+    margin = max([0.75 * page_width, *(ln.right for ln in lines)])
+    out: list[_PdfLine] = []
+    last: _PdfLine | None = None    # the printed line above, for its geometry
+    for line in lines:
+        if last is not None and _is_wrapped(last, line, margin):
+            whole = out[-1]
+            glue = "" if re.search(r"\w-$", whole.text) else " "
+            whole.text += glue + line.text
+            if whole.tail:
+                whole.tail += glue + line.text
+            elif whole.lead:
+                whole.lead += glue + line.text
+            # Judged by its own right edge, but as part of the paragraph it is in.
+            last = replace(line, lead=whole.lead, tail=whole.tail)
+        else:
+            out.append(replace(line))
+            last = line
+    return out
+
+
 def _pdf_lines(path: Path) -> tuple[list[CvLine], list[str], str]:
     lines: list[CvLine] = []
     raw: list[str] = []
-    records: list[tuple[float, str, bool]] = []
+    printed: list[_PdfLine] = []
     with pdfplumber.open(str(path)) as pdf:
-        for page in pdf.pages:
+        page_width = float(pdf.pages[0].width) if pdf.pages else 0.0
+        for number, page in enumerate(pdf.pages):
             raw.append(page.extract_text() or "")
-            words = page.extract_words(extra_attrs=["size", "fontname"])
-            buckets: dict[int, list[dict]] = {}
-            for w in words:
-                buckets.setdefault(int(round(w["top"] / 2.5)), []).append(w)
-            for _, group in sorted(buckets.items()):
-                group.sort(key=lambda w: w["x0"])
-                text = " ".join(w["text"] for w in group).strip()
-                # PDF text layers carry stray single glyphs (a rendered tab,
-                # a bullet artefact); they carry no content.
-                if len(text) < 2:
-                    continue
-                size = round(max(float(w["size"]) for w in group), 2)
-                bold = any("bold" in str(w.get("fontname", "")).lower() for w in group)
-                records.append((size, text, bold))
+            printed += _page_lines(page.extract_words(extra_attrs=["size", "fontname"]), number)
 
-    body_size = Counter(s for s, _, _ in records).most_common(1)[0][0] if records else 10.0
+    body_size = Counter(ln.size for ln in printed).most_common(1)[0][0] if printed else 10.0
+    records = _join_wrapped(printed, page_width)
     # A PDF CV has no table cell to hold the contact block: everything above
     # the first section heading is the header.
     first_heading = next(
-        (i for i, (_, t, _) in enumerate(records) if _normalise(t) in _CV_HEADERS),
+        (
+            i
+            for i, ln in enumerate(records)
+            if _normalise(ln.text) in _CV_HEADERS
+            or (i and ln.bold and _is_upper_heading(ln.text) and _section_key(ln.text))
+        ),
         min(len(records), 6),
     )
-    header_block = [t for _, t, _ in records[:first_heading]]
-    for size, text, bold in records[first_heading:]:
-        stripped = re.sub(r"^[-–—•*]\s*", "", text)
-        is_bullet = bool(re.match(r"^[-–—•*]\s+", text))
-        is_heading = (
-            not is_bullet
-            and len(text) <= 48
-            and (size > body_size + 0.5 or (bold and text == text.upper()))
-            and _normalise(text) in _CV_HEADERS
-            or (not is_bullet and len(text) <= 48 and size > body_size + 1.5)
+    header_block = [ln.text for ln in records[:first_heading]]
+    for line in records[first_heading:]:
+        text = line.text
+        is_bullet = bool(_BULLET_RE.match(text))
+        is_heading = not is_bullet and (
+            # An employer in bold capitals is not a section, unless it is set larger.
+            (
+                line.bold
+                and _is_upper_heading(text)
+                and (_section_key(text) is not None or line.size > body_size + 0.5)
+            )
+            or (
+                len(text) <= 48
+                and (
+                    line.size > body_size + 1.5
+                    or (line.size > body_size + 0.5 and _normalise(text) in _CV_HEADERS)
+                )
+            )
         )
-        lines.append(CvLine(text=stripped, is_heading=is_heading, is_bullet=is_bullet))
+        lines.append(
+            CvLine(
+                text=re.sub(r"^[-–—•*▪●◦‣·]\s*", "", text),
+                is_heading=is_heading,
+                is_bullet=is_bullet,
+                lead="" if is_bullet else line.lead,
+                tail="" if is_bullet else line.tail,
+            )
+        )
     return lines, header_block, "\n".join(raw)
 
 
@@ -265,10 +443,46 @@ def _normalise(text: str) -> str:
     return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9 ]+", " ", text.lower())).strip()
 
 
+def _section_key(text: str) -> str | None:
+    """The FR-102 section a heading opens, or None for one the schema lacks.
+
+    The section word has to close its part of the heading: "AI PROJECTS - ACADEMY"
+    names a section, "CUSTOMER EXPERIENCE MANAGER" and "FULL STACK DEVELOPER" a job.
+    """
+    whole = _normalise(text)
+    if whole in _CV_HEADERS:
+        return _CV_HEADERS[whole]
+    names = {word for word, _ in _HEADER_WORDS}
+    words: set[str] = set()
+    for part in re.split(r"[^\w\s-]|\s-+\s|\band\b", text.lower().replace("full-stack", "")):
+        part = re.split(r" (?:of|in|for|at|with) ", _normalise(part).replace("full stack", ""))[0]
+        found = _HEADER_TAIL_RE.sub("", part).split()
+        if found and found[-1] in names:
+            words.update(found)
+    return next((key for word, key in _HEADER_WORDS if word in words), None)
+
+
+def _is_upper_heading(text: str) -> bool:
+    """A capitals-only line; a long one counts only when it names a section."""
+    return (
+        text == text.upper()
+        and any(ch.isalpha() for ch in text)
+        and (len(text) <= 48 or (len(text) <= 80 and _section_key(text) is not None))
+    )
+
+
 def _split_fields(text: str) -> list[str]:
     parts = [p.strip() for p in _FIELD_SEP.split(text) if p.strip()]
     if len(parts) < 2:
         parts = [p.strip() for p in _LOOSE_SEP.split(text) if p.strip()]
+    return parts
+
+
+def _split_role(text: str) -> list[str]:
+    """``_split_fields`` for a job or a study, which may use a long dash instead."""
+    parts = _split_fields(text)
+    if len(parts) == 1:
+        parts = [p.strip() for p in _DASH_SEP.split(text, maxsplit=1) if p.strip()]
     return parts
 
 
@@ -281,6 +495,14 @@ def _split_dates(text: str) -> tuple[str, str | None]:
     if m:
         return text[: m.start()].strip(" ,;·•|"), m.group(1).strip()
     return text.strip(), None
+
+
+def _split_place(dates: str | None) -> tuple[str | None, str | None]:
+    """The place out of "Brussels · Jan 2020 - Mar 2022", as our own CV prints it."""
+    m = re.fullmatch(r"(.+?)\s*[·•|]\s*([^·•|]+)", dates or "")
+    if m and parse_date_range(m.group(2)) is not None:
+        return m.group(1), m.group(2)
+    return None, dates
 
 
 def _read_contact(header_block: list[str], doc: ParsedDocument) -> None:
@@ -311,7 +533,9 @@ def _read_contact(header_block: list[str], doc: ParsedDocument) -> None:
             doc.confidence("contact.headline", 0.85)
         elif not contact["location"]:
             first = re.split(r"\s*[|·•]\s*", line)[0].strip()
-            if re.fullmatch(r"[A-Za-zÀ-ſ .'’-]{2,40},\s*[A-Za-zÀ-ſ .'’-]{2,40}", first):
+            if re.fullmatch(
+                r"[A-Za-zÀ-ſ .'’-]{2,40}(?:,\s*[A-Za-zÀ-ſ .'’-]{2,40}|\s*\(\d{4,5}\))", first
+            ):
                 contact["location"] = first
                 doc.confidence("contact.location", 0.8)
 
@@ -324,10 +548,11 @@ def _flush_prose(buffer: list[str], target: dict[str, Any], key: str) -> None:
 
 def _read_experience_entry(line: CvLine) -> dict[str, Any]:
     head, dates = _split_dates(line.text)
-    parts = _split_fields(head)
+    place, dates = _split_place(dates)
+    parts = _split_role(head)
     title = parts[0] if parts else head
     company = parts[1] if len(parts) > 1 else None
-    location = parts[2] if len(parts) > 2 else None
+    location = parts[2] if len(parts) > 2 else place
     rng = parse_date_range(dates) if dates else None
     return {
         "company": company, "title": title, "start": rng.start if rng else None,
@@ -339,17 +564,39 @@ def _read_experience_entry(line: CvLine) -> dict[str, Any]:
 
 def _read_education_entry(line: CvLine) -> dict[str, Any]:
     head, dates = _split_dates(line.text)
-    parts = _split_fields(head)
+    place, dates = _split_place(dates)
+    parts = _split_role(head)
     rng = parse_date_range(dates) if dates else None
     return {
         "school": parts[1] if len(parts) > 1 else (parts[0] if parts else head),
         "degree": parts[0] if len(parts) > 1 else None,
         "field": None,
-        "location": parts[2] if len(parts) > 2 else None,
+        "location": parts[2] if len(parts) > 2 else place,
         "start_year": year_of(rng.start) if rng else None,
         "end_year": year_of(rng.end) if rng else None,
         "description": None,
     }
+
+
+def _is_job_title(text: str, following: str) -> bool:
+    """A job title in bold capitals, with its employer and dates on the next line.
+
+    "MANAGER, CUSTOMER EXPERIENCE" also reads as a heading.  It is a title when
+    the dated line has an employer only; under "OTHER EXPERIENCE" that line names
+    the job as well.  A project may be dated the same way, so a title that ends in
+    another section's word has to open with something else, as in "SENIOR
+    CONSULTANT - SAP PROJECTS".
+    """
+    head, dates = _split_dates(following)
+    if parse_date_range(dates or "") is None or _normalise(text) in _CV_HEADERS:
+        return False
+    key = _section_key(text)
+    if key is None:
+        return True
+    opening = re.split(r",|\s[-–—]\s", text)[0]
+    return len(_split_role(head)) < 2 and (
+        key == "experience" or (opening != text and _section_key(opening) is None)
+    )
 
 
 def _build_sections(lines: list[CvLine], doc: ParsedDocument) -> None:
@@ -359,6 +606,21 @@ def _build_sections(lines: list[CvLine], doc: ParsedDocument) -> None:
     bullets: list[str] = []
     prose: list[str] = []
     unknown_title: str | None = None
+    # When a section sets its titles in bold, which its first entry shows, a plain
+    # line without a date is text about the entry above it, not a new entry.
+    styled = False
+    # A few bold words in the first entry are weaker proof than a title all in
+    # bold: "**AWS** Practitioner" can stand above a plain "Scrum Master".
+    partly = False
+
+    def continues(line: CvLine) -> bool:
+        """Whether a line belongs to the entry above; the layout is all there is to tell."""
+        if entry is None or line.is_bullet:
+            return entry is not None
+        if not styled or line.lead or _split_dates(line.text)[1] is not None:
+            return False
+        reads_as_text = line.text.endswith((".", ";", ":", "!", "?")) or len(line.text) > 80
+        return section == "experience" or not partly or reads_as_text
 
     def close_entry() -> None:
         nonlocal entry, bullets
@@ -383,10 +645,17 @@ def _build_sections(lines: list[CvLine], doc: ParsedDocument) -> None:
             prose = []
         unknown_title = None
 
-    for line in lines:
-        if line.is_heading:
+    for line, following in zip(lines, [*lines[1:], None], strict=True):
+        if entry is None:
+            styled, partly = bool(line.lead), bool(line.lead and line.tail)
+        if line.is_heading and not (
+            section == "experience"
+            and following is not None
+            and not following.is_heading
+            and _is_job_title(line.text, following.text)
+        ):
             close_section()
-            key = _CV_HEADERS.get(_normalise(line.text))
+            key = _section_key(line.text)
             if key is None:
                 section, unknown_title = "other", line.text.strip()
             else:
@@ -400,7 +669,7 @@ def _build_sections(lines: list[CvLine], doc: ParsedDocument) -> None:
             continue
 
         if section == "experience":
-            if line.is_bullet:
+            if line.is_bullet or continues(line):
                 bullets.append(line.text)
             else:
                 close_entry()
@@ -411,7 +680,7 @@ def _build_sections(lines: list[CvLine], doc: ParsedDocument) -> None:
         if section == "education":
             # A bullet, or a sentence, continues the study above it; anything
             # else starts a new one.
-            if entry is not None and (line.is_bullet or line.text.endswith((".", ";"))):
+            if entry is not None and (continues(line) or line.text.endswith((".", ";"))):
                 bullets.append(line.text)
             else:
                 close_entry()
@@ -432,7 +701,7 @@ def _build_sections(lines: list[CvLine], doc: ParsedDocument) -> None:
             continue
 
         if section in _ENTRY_LIST_KEYS:
-            if line.is_bullet and entry is not None:
+            if continues(line):
                 bullets.append(line.text)
             else:
                 close_entry()
@@ -468,6 +737,16 @@ def _read_skill_line(line: CvLine, doc: ParsedDocument) -> None:
     text = line.text
     categorised = bool(line.lead and line.tail)
     body = line.tail if categorised else text
+    if categorised and _LANGUAGE_LEAD_RE.match(line.lead) and _SPOKEN_RE.search(body):
+        # "Languages: Python, SQL, English" mixes the two kinds.
+        items = _split_outside_parens(body)
+        spoken = [i for i in items if _SPOKEN_RE.search(i) or re.search(r"\b[ABC][12]\b", i)]
+        for item in spoken:
+            _read_language_line(CvLine(text=item), doc)
+        body = ", ".join(i for i in items if i not in spoken)
+    if categorised and _LEARNING_RE.fullmatch(line.lead.strip(" :")):
+        doc.sections["other"].setdefault("learning", []).append(body)
+        return
     # A bullet written as a sentence is an "area of focus", not a skill label;
     # splitting it on commas would manufacture labels nothing can normalise.
     if not categorised and len(body.split()) >= 7 and body.rstrip().endswith("."):
@@ -505,20 +784,26 @@ def _split_outside_parens(text: str) -> list[str]:
     return out
 
 
+def _level(text: str) -> str:
+    """``native`` in lower case, a CEFR level ("C1") in capitals."""
+    text = text.strip()
+    return text.upper() if len(text) == 2 else text.lower()
+
+
 def _read_language_line(line: CvLine, doc: ParsedDocument) -> None:
     text = line.text
     pairs = re.findall(
         r"([A-Za-zÀ-ſ]{3,20})\s*[:(]?\s*"
         r"(native|bilingual|fluent|full professional|professional|working|"
         r"elementary|basic|beginner|intermediate|advanced|mother tongue|"
-        r"moedertaal|courant|maternelle)\)?",
+        r"moedertaal|courant|maternelle|[abc][12])\b\)?",
         text,
         re.IGNORECASE,
     )
     if pairs:
         for language, proficiency in pairs:
             doc.sections["languages"].append(
-                {"language": language.strip().title(), "proficiency": proficiency.strip().lower()}
+                {"language": language.strip().title(), "proficiency": _level(proficiency)}
             )
         doc.confidence(f"languages.{len(doc.sections['languages']) - 1}.language", 0.85)
         return

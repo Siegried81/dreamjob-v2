@@ -11,13 +11,15 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from docx.enum.text import WD_TAB_ALIGNMENT
 from reportlab.lib import colors
 from reportlab.lib.units import mm
-from reportlab.platypus import Image, Paragraph, Spacer, Table, TableStyle
+from reportlab.platypus import Image, Paragraph, Table, TableStyle
 
 from dreamjob.documents.pdf_builder import (
     HorizontalRule,
     PdfBuilder,
+    cv_stylesheet,
     escape,
 )
 from dreamjob.documents.templates import CvDocument
@@ -48,51 +50,43 @@ PHOTO_WIDTH_MM = 28.0
 def render_docx(cv: CvDocument, path: str | Path) -> Path:
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    document = new_document(margin_cm=1.8)
+    document = new_document(margin_cm=1.5)
     accent = cv.accent
 
     _docx_header(document, cv, accent)
 
     if cv.summary:
         _docx_heading(document, cv.section_label("summary"), accent)
-        para(document, cv.summary, size=9.5, align="justify")
+        para(document, cv.summary, size=9)
+
+    if cv.skills:
+        _docx_heading(document, cv.section_label("skills"), accent)
+        para(document, " · ".join(cv.skills), size=9)
 
     if cv.experience:
         _docx_heading(document, cv.section_label("experience"), accent)
         for job in cv.experience:
-            heading = para(document, space_before=4, space_after=0)
-            run = heading.add_run(job.title or job.company)
-            run.bold = True
-            run.font.size = _pt(10.5)
-            if job.title and job.company:
-                tail = heading.add_run(f"  |  {job.company}")
-                tail.font.size = _pt(10.5)
-            meta = " · ".join(p for p in (job.period(cv.language), job.location) if p)
-            if meta:
-                para(document, meta, size=8.5, italic=True, colour="#5b6b7c", space_after=2)
+            _docx_dated(document, _title(job.title, job.company), _when(cv, job))
             for line in job.bullets:
-                bullet(document, line, size=9.5)
+                bullet(document, line, size=9)
+
+    if cv.projects:
+        _docx_heading(document, cv.section_label("projects"), accent)
+        for project in cv.projects:
+            _docx_dated(document, project.title, project.date or "")
+            if project.detail:
+                para(document, project.detail, size=9, space_after=1)
 
     if cv.education:
         _docx_heading(document, cv.section_label("education"), accent)
         for study in cv.education:
-            heading = para(document, space_before=3, space_after=0)
-            run = heading.add_run(study.school)
-            run.bold = True
-            run.font.size = _pt(10)
-            line = " · ".join(p for p in (study.line(), study.period(cv.language)) if p)
-            if line:
-                para(document, line, size=8.5, italic=True, colour="#5b6b7c", space_after=2)
+            _docx_dated(document, _title(study.line(), study.school), study.period(cv.language))
             if study.detail:
-                para(document, study.detail, size=9)
-
-    if cv.skills:
-        _docx_heading(document, cv.section_label("skills"), accent)
-        para(document, " · ".join(cv.skills), size=9.5)
+                para(document, study.detail, size=9, space_after=1)
 
     if cv.languages:
         _docx_heading(document, cv.section_label("languages"), accent)
-        para(document, " · ".join(entry.line() for entry in cv.languages), size=9.5)
+        para(document, " · ".join(entry.line() for entry in cv.languages), size=9)
 
     for key, entries in cv.entry_sections():
         _docx_heading(document, cv.section_label(key), accent)
@@ -100,7 +94,7 @@ def render_docx(cv: CvDocument, path: str | Path) -> Path:
             text = entry.title
             if entry.date:
                 text = f"{text} ({entry.date})"
-            bullet(document, text, size=9.5)
+            bullet(document, text, size=9)
             if entry.detail:
                 para(document, entry.detail, size=8.5, colour="#5b6b7c")
 
@@ -115,10 +109,31 @@ def _pt(value: float):  # noqa: ANN202 - thin alias, keeps the layout code reada
     return Pt(value)
 
 
+def _title(role: str | None, place: str | None) -> str:
+    """One line for role and place, so the Word and PDF titles cannot differ."""
+    return "  |  ".join(p for p in (role, place) if p)
+
+
+def _when(cv: CvDocument, job) -> str:
+    """What goes at the right margin of a job: a line of its own costs a page."""
+    return " · ".join(p for p in (job.location, job.period(cv.language)) if p)
+
+
+def _docx_dated(document, title: str, when: str) -> None:
+    """A bold title with its dates at the right margin, on one line."""
+    line = para(document, title, size=9.5, bold=True, space_before=3, space_after=0)
+    line.paragraph_format.keep_with_next = True
+    if when:
+        section = document.sections[0]
+        width = section.page_width - section.left_margin - section.right_margin
+        line.paragraph_format.tab_stops.add_tab_stop(width, WD_TAB_ALIGNMENT.RIGHT)
+        line.add_run(f"\t{when}").font.size = _pt(8.5)
+
+
 def _docx_heading(document, text: str, accent: str) -> None:
     paragraph = para(
         document, text.upper(), size=10, bold=True, colour=accent,
-        space_before=10, space_after=2,
+        space_before=6, space_after=2,
     )
     rule(paragraph, accent)
 
@@ -139,7 +154,7 @@ def _docx_header(document, cv: CvDocument, accent: str) -> None:
         photo_paragraph.add_run().add_picture(str(cv.photo_path), width=_cm(3.0))
     else:
         _docx_identity(document, cv, accent, contact_lines)
-    rule(para(document, space_after=6), accent, size=12)
+    rule(para(document, size=4, space_after=2), accent, size=12)
 
 
 def _docx_identity(container, cv: CvDocument, accent: str, contact_lines: list[str]) -> None:
@@ -157,7 +172,6 @@ def _cm(value: float):  # noqa: ANN202
 
 
 def _docx_footer(document, cv: CvDocument) -> None:
-    """FR-331: the generation date and data versions travel with the file."""
     paragraph = document.sections[0].footer.paragraphs[0]
     paragraph.text = cv.meta.footer_line()
     for run in paragraph.runs:
@@ -171,8 +185,8 @@ def _docx_footer(document, cv: CvDocument) -> None:
 
 def render_pdf(cv: CvDocument, path: str | Path) -> Path:
     accent = colors.HexColor(cv.accent)
-    builder = PdfBuilder(cv.meta, accent=accent, margins_mm=16)
-    styles = builder.styles
+    builder = PdfBuilder(cv.meta, accent=accent, margins_mm=15)
+    styles = builder.styles = cv_stylesheet(accent)
 
     identity: list = [
         Paragraph(escape(cv.contact.name), styles["title"]),
@@ -214,30 +228,29 @@ def render_pdf(cv: CvDocument, path: str | Path) -> Path:
         builder.story.extend(identity)
 
     builder.story.append(HorizontalRule(colour=accent, thickness=1.2))
-    builder.spacer(3)
 
     if cv.summary:
         builder.h1(cv.section_label("summary"))
         builder.para(cv.summary)
+
+    if cv.skills:
+        builder.h1(cv.section_label("skills"))
+        builder.para(" · ".join(cv.skills))
 
     if cv.experience:
         builder.h1(cv.section_label("experience"))
         for job in cv.experience:
             builder.keep_together(lambda sub, job=job: _pdf_job(sub, cv, job))
 
+    if cv.projects:
+        builder.h1(cv.section_label("projects"))
+        for project in cv.projects:
+            builder.keep_together(lambda sub, project=project: _pdf_project(sub, project))
+
     if cv.education:
         builder.h1(cv.section_label("education"))
         for study in cv.education:
-            line = " · ".join(p for p in (study.line(), study.period(cv.language)) if p)
-            builder.h2(study.school)
-            if line:
-                builder.para(line, style="note")
-            if study.detail:
-                builder.para(study.detail)
-
-    if cv.skills:
-        builder.h1(cv.section_label("skills"))
-        builder.para(" · ".join(cv.skills))
+            builder.keep_together(lambda sub, study=study: _pdf_study(sub, cv, study))
 
     if cv.languages:
         builder.h1(cv.section_label("languages"))
@@ -257,11 +270,44 @@ def _pdf_entries(sub: PdfBuilder, cv: CvDocument, key: str, entries) -> None:
     sub.bullets([f"{e.title} ({e.date})" if e.date else e.title for e in entries])
 
 
+def _pdf_dated(sub: PdfBuilder, title: str, when: str) -> None:
+    """A bold title with its dates at the right margin, on one line."""
+    heading = Paragraph(escape(title), sub.styles["h2"])
+    if not when:
+        sub.story.append(heading)
+        return
+    dates = Paragraph(f'<para align="right">{escape(when)}</para>', sub.styles["note"])
+    width = 48 * mm
+    # A platypus frame keeps 6 points of its own on each side.
+    row = Table(
+        [[heading, dates]], colWidths=[sub.content_width - 12 - width, width], hAlign="LEFT"
+    )
+    row.setStyle(
+        TableStyle(
+            [
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ("LEFTPADDING", (0, 0), (-1, -1), 0),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+                ("TOPPADDING", (0, 0), (-1, -1), 3),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 1),
+            ]
+        )
+    )
+    sub.story.append(row)
+
+
 def _pdf_job(sub: PdfBuilder, cv: CvDocument, job) -> None:
-    title = " | ".join(p for p in (job.title, job.company) if p)
-    sub.story.append(Paragraph(f"<b>{escape(title)}</b>", sub.styles["h2"]))
-    meta = " · ".join(p for p in (job.period(cv.language), job.location) if p)
-    if meta:
-        sub.story.append(Paragraph(escape(meta), sub.styles["note"]))
+    _pdf_dated(sub, _title(job.title, job.company), _when(cv, job))
     sub.bullets(job.bullets)
-    sub.story.append(Spacer(1, 2 * mm))
+
+
+def _pdf_project(sub: PdfBuilder, project) -> None:
+    """One project, drawn apart so it can be kept whole on a page."""
+    _pdf_dated(sub, project.title, project.date or "")
+    sub.para(project.detail)
+
+
+def _pdf_study(sub: PdfBuilder, cv: CvDocument, study) -> None:
+    """One study, drawn apart so it can be kept whole on a page."""
+    _pdf_dated(sub, _title(study.line(), study.school), study.period(cv.language))
+    sub.para(study.detail)

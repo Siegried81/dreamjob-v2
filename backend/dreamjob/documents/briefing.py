@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Any
 
 from dreamjob.db.connection import utcnow
-from dreamjob.documents._llm import complete_json
+from dreamjob.documents._llm import complete_json, opening_blob
 from dreamjob.documents.pdf_builder import (
     PdfBuilder,
     cover_page,
@@ -571,7 +571,7 @@ def _interview_prep(
             user,
             untrusted={
                 "company": _company_blob(inputs),
-                "opening": _opening_blob(inputs),
+                "opening": opening_blob(inputs),
             },
             entity_type="opportunity",
             entity_id=opportunity.get("id"),
@@ -793,16 +793,3 @@ def _company_blob(inputs: dict) -> str:
         ensure_ascii=False,
         default=str,
     )[:25_000]
-
-
-def _opening_blob(inputs: dict) -> str:
-    import json  # noqa: PLC0415
-
-    return json.dumps(
-        {
-            "opportunity": inputs.get("opportunity") or {},
-            "vacancy": inputs.get("vacancy") or {},
-        },
-        ensure_ascii=False,
-        default=str,
-    )[:15_000]
