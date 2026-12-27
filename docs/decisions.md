@@ -891,7 +891,22 @@ An edited posting that already has an opportunity is scored again on its new
 wording, and the model's opinion of the old one is dropped. A new salary or posting
 date also changes the score, but keeps that opinion, which is about the text. The
 posting is still not counted as new. A posting read again without a salary keeps the
-estimated one, which used to be erased.
+estimated one, which used to be erased, and one that states a single bound keeps the
+other one. A new or edited posting on a followed board or company is priced before it is
+scored; a new one used to be scored without its estimate. A stated range given the wrong
+way round is put in order when it is read, and a new bound that passes the old opposite
+one replaces it, so no range is shown that nobody posted.
+
+On a followed board, an edit counts however the posting was recognised. When it was
+by its title and place, only the campaigns that already hold it are refreshed, so a
+role the seeker deleted doesn't come back. Job alert e-mails are left out: they carry
+one line about the job, which must not replace the real text. A score worked out on a
+version that was edited meanwhile is dropped, not stored.
+
+A verdict on an address is written only while the contact still has that address, and a
+contact whose address is replaced loses the old verdict. A contact that is private to
+somebody else's campaign is never changed or shown: a seeker who adds or finds the same
+person gets a contact of their own.
 
 A town followed by an American state is American: "Dublin, Ohio", "Berlin,
 Connecticut". States and codes that can also be a town or a country (Georgia,

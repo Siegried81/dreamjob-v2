@@ -495,6 +495,7 @@ def _dns(monkeypatch: pytest.MonkeyPatch, mx: Exception, a: Exception) -> None:
         (dns.resolver.LifetimeTimeout, dns.resolver.NoAnswer, True),
         (dns.resolver.NoAnswer, dns.resolver.LifetimeTimeout, True),
         (dns.resolver.LifetimeTimeout, dns.resolver.NXDOMAIN, False),
+        (dns.resolver.NXDOMAIN, dns.resolver.LifetimeTimeout, False),
         (dns.resolver.NXDOMAIN, dns.resolver.NXDOMAIN, False),
         (dns.resolver.NoAnswer, dns.resolver.NoAnswer, False),
     ],

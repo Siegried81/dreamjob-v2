@@ -1150,6 +1150,83 @@ def test_the_api_covers_the_contact_lifecycle() -> None:
         assert "contacts" in client.post("/api/contacts/retention/sweep").json()
 
 
+def test_a_verdict_stays_with_the_address_it_is_about() -> None:
+    """The contact's address can be replaced while the old one is being checked."""
+    ids = _seed()
+    person = {"company_id": ids["company_id"], "linkedin_url": "https://linkedin.com/in/ann-x"}
+    contact_id, _ = repo.upsert_contact({**person, "email": "ann@old.example"})
+    repo.set_validation(contact_id, "valid", {"mx": {"ok": True}}, email="ann@old.example")
+    assert repo.get_contact(contact_id)["email_validation"] == "valid"
+
+    assert repo.upsert_contact({**person, "email": "ann@new.example"}) == (contact_id, False)
+    row = repo.get_contact(contact_id)
+    assert row["email"] == "ann@new.example"
+    assert row["email_validation"] is None and row["email_validation_detail"] is None
+
+    repo.cache_validation("ann@old.example", "valid", {}, "2999-01-01T00:00:00+00:00")
+    validation.validate("ann@old.example", allow_smtp=False, contact_id=contact_id)
+    assert repo.get_contact(contact_id)["email_validation"] is None
+
+
+def test_a_seeker_cannot_change_the_verdict_on_a_private_contact_of_another() -> None:
+    from dreamjob.api.deps import CurrentSeeker, current_seeker
+    from dreamjob.api.routers import contacts as router_module
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    ids = _seed()
+    stranger = insert_row(
+        "job_seeker",
+        {
+            "email": "other@example.org",
+            "password_hash": "x",
+            "display_name": "Other",
+            "created_at": utcnow(),
+            "updated_at": utcnow(),
+        },
+    )
+    address, profile = "ann@acme-data.example", "https://www.linkedin.com/in/ann"
+    contact_id, _ = repo.upsert_contact(
+        {
+            "company_id": ids["company_id"],
+            "email": address,
+            "linkedin_url": profile,
+            "shareable": 0,
+            "owning_campaign_id": ids["campaign_id"],
+        }
+    )
+    repo.set_validation(contact_id, "valid")
+    for checked in (address, "new@acme-data.example"):
+        repo.cache_validation(checked, "invalid", {}, "2999-01-01T00:00:00+00:00")
+    app = FastAPI()
+    app.include_router(router_module.router, prefix="/api/contacts")
+
+    def verdict_after_adding_as(seeker_id: str) -> str:
+        app.dependency_overrides[current_seeker] = lambda: CurrentSeeker(
+            id=seeker_id, email="x@example.org", display_name="X", is_admin=False, locale="en"
+        )
+        with TestClient(app) as client:
+            added = client.post(
+                f"/api/contacts/companies/{ids['company_id']}/manual",
+                json={
+                    "company_id": ids["company_id"],
+                    "email": "new@acme-data.example" if seeker_id == stranger else address,
+                    "linkedin_url": profile,
+                },
+            )
+            assert added.status_code == 201, added.text
+            assert (added.json()["id"] == contact_id) is (seeker_id != stranger)
+            checked = client.post(
+                f"/api/contacts/{contact_id}/validate", json={"allow_smtp": False}
+            )
+            assert checked.status_code == (404 if seeker_id == stranger else 200)
+        return repo.get_contact(contact_id)["email_validation"]
+
+    assert verdict_after_adding_as(stranger) == "valid"
+    assert repo.get_contact(contact_id)["email"] == address
+    assert verdict_after_adding_as(ids["seeker_id"]) == "invalid"
+
+
 def test_the_contacts_screen_can_scrape_a_company_and_a_shortlist(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

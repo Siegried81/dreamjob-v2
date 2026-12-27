@@ -548,6 +548,17 @@ def contacts_for_company(
     )
 
 
+def _may_judge(seeker: CurrentSeeker, contact: dict) -> bool:
+    """Whether this seeker may change the verdict on a contact (NFR-303).
+
+    Not when it is private to somebody else's campaign: the verdict decides
+    whether that campaign can write to the person.
+    """
+    return not contact.get("owning_campaign_id") or repo.contact_owned_by(
+        seeker.id, contact["id"]
+    )
+
+
 @router.post("/companies/{company_id}/manual", status_code=status.HTTP_201_CREATED)
 def add_contact(company_id: str, body: ManualContactRequest, seeker: Seeker) -> dict[str, Any]:
     """Record a contact the job seeker found themselves (FR-301, FR-306)."""
@@ -580,7 +591,7 @@ def add_contact(company_id: str, body: ManualContactRequest, seeker: Seeker) -> 
             "confidence": 0.9,
         }
     )
-    contact_id, created = repo.upsert_contact(values)
+    contact_id, created = repo.upsert_contact(values, job_seeker_id=seeker.id)
     if body.email and body.validate_now:
         validation.validate(body.email, allow_smtp=False, contact_id=contact_id)
     record_audit(
@@ -809,7 +820,7 @@ async def validate_contact(
     """Re-run the FR-304 checks for one stored contact."""
     body = request or ValidateRequest()
     contact = repo.get_contact(contact_id)
-    if contact is None:
+    if contact is None or not _may_judge(seeker, contact):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "contact not found")
     if not contact.get("email"):
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "this contact has no e-mail address")

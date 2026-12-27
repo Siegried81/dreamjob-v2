@@ -857,7 +857,9 @@ async def discover_for_opportunity(
     report.candidates = rank(usable)[:max_candidates]
 
     if persist:
-        report.stored = _persist(report.candidates, company_id, campaign_id)
+        report.stored = _persist(
+            report.candidates, company_id, campaign_id, job_seeker_id
+        )
         record_audit(
             "contacts.discovered",
             entity_type="opportunity",
@@ -908,7 +910,10 @@ def _first_usable(
 
 
 def _persist(
-    candidates: list[ContactCandidate], company_id: str, campaign_id: str | None
+    candidates: list[ContactCandidate],
+    company_id: str,
+    campaign_id: str | None,
+    job_seeker_id: str,
 ) -> int:
     """Store the ranked candidates, minimised to FR-306."""
     stored = 0
@@ -918,7 +923,7 @@ def _persist(
         access_method = "browser" if candidate.source == "browser" else "http"
         scope = storage_scope(access_method, campaign_id)
         contact_id, _created = repo.upsert_contact(
-            candidate.as_contact_row(company_id, scope)
+            candidate.as_contact_row(company_id, scope), job_seeker_id=job_seeker_id
         )
         candidate.contact_id = contact_id
         stored += 1

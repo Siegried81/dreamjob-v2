@@ -552,6 +552,10 @@ class KnowledgeBaseWriter:
         update, and the row keeps its own key rather than losing the merge.
         """
         merged = _merge(existing, data)
+        low, high = ({**existing, **merged}.get(k) for k in ("salary_min", "salary_max"))
+        if low and high and low > high and not (data.get("salary_min") and data.get("salary_max")):
+            # The new bound passed the old one, which the posting no longer states.
+            merged["salary_max" if data.get("salary_min") else "salary_min"] = None
         # FR-184: a merge enriches the posting we already hold, it does
         # not re-label it.  A different title is a different opening, so the
         # surviving row keeps the title it was created with - overwriting it

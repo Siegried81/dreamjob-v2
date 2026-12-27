@@ -1950,7 +1950,10 @@ def test_a_non_breaking_hyphen_prints_as_a_hyphen() -> None:
         ("I build back ends.\n-Built APIs\n-Led a team", "I build back ends."),
         ("I build back ends.\n\u2022dbt models", "I build back ends."),
         ("I moved a cloud\n-based stack and cut costs by\n-5 % a year.",
-         "I moved a cloud -based stack and cut costs by -5 % a year."),
+         "I moved a cloud-based stack and cut costs by -5 % a year."),
+        ("I build back ends.\n1. Built APIs\n2. Led a team", "I build back ends."),
+        ("Ich leite das Team seit dem\n1. März 2020.", "Ich leite das Team seit dem 1. März 2020."),
+        ("I cut costs by\n20. Then I led a team.", "I cut costs by 20. Then I led a team."),
     ],
 )
 def test_the_plain_email_quotes_the_first_paragraph_of_the_summary(

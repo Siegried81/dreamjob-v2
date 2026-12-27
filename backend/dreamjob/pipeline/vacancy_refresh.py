@@ -66,11 +66,15 @@ class BoardUnreadable(RuntimeError):
     """The board could not be read at all (no adapter for its vendor)."""
 
 
-async def _read_board(board: dict[str, Any], egress: EgressClient) -> tuple[list[dict], int]:
-    """Read one ATS board: the vacancy rows to offer, and how many are new.
+async def _read_board(
+    board: dict[str, Any], egress: EgressClient
+) -> tuple[list[dict], int, set[str]]:
+    """Read one ATS board: its vacancy rows, how many are new, which only refresh.
 
     A posting edited under its address is offered again without being new: a
-    campaign that refused its old title or place may accept the current one.
+    campaign that refused its old title or place may accept the current one.  One
+    recognised by its title and place has neither changed, so it is only for the
+    campaigns that hold it, whose salary or description may be out of date.
 
     Mirrors :func:`watchlist._ats_board` (same adapter, same plan item, same
     writer) but keeps the writer's outcomes, because only they say which rows
@@ -94,12 +98,14 @@ async def _read_board(board: dict[str, Any], egress: EgressClient) -> tuple[list
     records = await adapter.run(item)
     writer = knowledge_base.KnowledgeBaseWriter(adapter_key=adapter_key)
     outcomes = [o for o in writer.write_many(records) if o.entity_type == "vacancy"]
-    offered = [
+    offered = {
         o.entity_id for o in outcomes
         if o.created or o.matched_on == knowledge_base.MATCHED_ON_URL
-    ]
-    rows = [row for row in (kb_repo.get_vacancy(vid) for vid in offered) if row]
-    return rows, sum(o.created for o in outcomes)
+    }
+    read = dict.fromkeys(o.entity_id for o in outcomes if o.entity_id)
+    rows = [row for row in (kb_repo.get_vacancy(vid) for vid in read) if row]
+    return rows, sum(o.created for o in outcomes), set(read) - offered
+
 
 #: ``app_setting`` key holding the last company id a pass read.
 SETTING_CURSOR = "vacancy_refresh.cursor"
@@ -189,7 +195,7 @@ async def refresh(*, limit: int = BOARDS_PER_PASS) -> dict[str, Any]:
     async with EgressClient() as egress:
         for board in chosen:
             try:
-                rows, new = await _read_board(board, egress)
+                rows, new, known = await _read_board(board, egress)
             except Exception as exc:  # noqa: BLE001 - a dead board is counted, not raised
                 log.info("Vacancy refresh: %s/%s not read: %s",
                          board["vendor"], board["slug"], f"{type(exc).__name__}: {exc}"[:300])
@@ -204,7 +210,9 @@ async def refresh(*, limit: int = BOARDS_PER_PASS) -> dict[str, Any]:
             report["new_vacancies"] += new
             for seeker_id, campaign_id in board["followers"]:
                 try:
-                    added = watchlist.add_to_ranked_list(seeker_id, campaign_id, rows)
+                    added = watchlist.add_to_ranked_list(
+                        seeker_id, campaign_id, rows, refresh_only=known
+                    )
                 except Exception:  # noqa: BLE001 - one campaign must not stop the board
                     log.exception("Vacancy refresh could not add to campaign %s", campaign_id)
                     report["errors"] += 1

@@ -2680,7 +2680,9 @@ def _score_one(
         log.exception("Scoring failed for opportunity %s", opportunity.get("id"))
         report.errors.append(f"{opportunity.get('id')}: {exc}")
         return None
-    repo.save_scores(opportunity["id"], columns, job_seeker_id=job_seeker_id)
+    repo.save_scores(
+        opportunity["id"], columns, job_seeker_id=job_seeker_id, scored=opportunity
+    )
     return columns
 
 

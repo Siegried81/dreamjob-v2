@@ -310,6 +310,9 @@ def normalise_vacancy(
     salary_min = vacancy.get("salary_min")
     salary_max = vacancy.get("salary_max")
     stated = salary_min is not None or salary_max is not None
+    if salary_min is not None and salary_max is not None and salary_min > salary_max:
+        # Pricing stores them in order, and a re-read must compare equal to it.
+        salary_min, salary_max = salary_max, salary_min
 
     record = {
         "kind": KIND_VACANCY,

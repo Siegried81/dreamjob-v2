@@ -722,6 +722,7 @@ def test_new_vacancies_join_the_ranked_list_under_the_campaign_directives(
     from dreamjob.db.connection import insert_row, to_json, utcnow
     from dreamjob.db.repositories import opportunities as opp_repo
     from dreamjob.monitoring import watchlist
+    from dreamjob.pipeline import scoring
 
     data = seed()
     fresh_id = insert_row(
@@ -780,18 +781,69 @@ def test_new_vacancies_join_the_ranked_list_under_the_campaign_directives(
     assert rescored["score"] not in (None, 0.123) and rescored["scored_at"] > "2020-01-01"
     assert rescored["rationale"] != "Old." and "carried_forward" not in str(rescored["score_detail"])
 
-    # Stopped between the two writes, the row has no score rather than an old one.
-    def stop(*_args: object, **_kwargs: object) -> None:
-        raise RuntimeError("stopped")
-
-    with monkeypatch.context() as patch:
-        patch.setattr(opp_repo, "upsert_synthesised", stop)
-        with pytest.raises(RuntimeError):
-            watchlist.add_to_ranked_list(
-                data["seeker_id"], data["campaign_id"], [{**edited, "title": "Cook"}]
-            )
+    # The old score goes in the same write as the old wording.
+    monkeypatch.setattr(scoring, "score_unscored", lambda *_a, **_k: 0)
+    watchlist.add_to_ranked_list(
+        data["seeker_id"], data["campaign_id"], [{**edited, "title": "Cook"}]
+    )
     cleared = opp_repo.get_opportunity(added[0], data["seeker_id"])
+    assert cleared["title"] == "Cook"
     assert all(not cleared[field] for field in opp_repo.SCORE_FIELDS)
+
+
+def test_a_score_of_the_old_wording_is_not_stored_on_the_new_one(monkeypatch) -> None:
+    from dreamjob.db.repositories import opportunities as opp_repo
+    from dreamjob.pipeline import scoring
+
+    data = seed()
+    row_id = opp_repo.create_opportunity(
+        data["seeker_id"], data["campaign_id"], {"kind": "vacancy", "title": "Old title"}
+    )
+    read = opp_repo.get_opportunity(row_id, data["seeker_id"])
+    monkeypatch.setattr(scoring, "score_opportunity", lambda *_a, **_k: {"score": 0.123})
+    report = scoring.ScoringReport(campaign_id=data["campaign_id"])
+
+    opp_repo.update_opportunity(row_id, {"title": "New title"})
+    scoring._score_one(read, None, None, data["seeker_id"], report)
+    assert opp_repo.get_opportunity(row_id, data["seeker_id"])["score"] is None
+
+    read = opp_repo.get_opportunity(row_id, data["seeker_id"])
+    scoring._score_one(read, None, None, data["seeker_id"], report)
+    assert opp_repo.get_opportunity(row_id, data["seeker_id"])["score"] == 0.123
+
+    # A salary stated meanwhile is an edit too.
+    opp_repo.update_opportunity(row_id, {"comp_is_stated": 1, "comp_min": 40000, "score": None})
+    scoring._score_one(read, None, None, data["seeker_id"], report)
+    assert opp_repo.get_opportunity(row_id, data["seeker_id"])["score"] is None
+
+    # Pricing fills the missing end of a stated salary meanwhile: not an edit.
+    opp_repo.update_opportunity(row_id, {"comp_is_stated": 1, "comp_min": 70000, "score": None})
+    read = opp_repo.get_opportunity(row_id, data["seeker_id"])
+    opp_repo.save_compensation(row_id, {"comp_max": 70000})
+    scoring._score_one(read, None, None, data["seeker_id"], report)
+    assert opp_repo.get_opportunity(row_id, data["seeker_id"])["score"] == 0.123
+
+
+def test_a_new_posting_is_priced_before_it_is_scored() -> None:
+    from dreamjob.db.connection import insert_row, utcnow
+    from dreamjob.db.repositories import opportunities as opp_repo
+    from dreamjob.monitoring import watchlist
+
+    data = seed()
+    vacancy_id = insert_row(
+        "vacancy",
+        {
+            "company_id": data["company_id"],
+            "title": "Junior Analytics Engineer",
+            "country": "BE",
+            "collected_at": utcnow(),
+        },
+    )
+    [row_id] = watchlist.add_to_ranked_list(
+        data["seeker_id"], data["campaign_id"], [opp_repo.get_vacancy(vacancy_id)]
+    )
+    row = opp_repo.get_opportunity(row_id, data["seeker_id"])
+    assert row["comp_max"] and row["score"] is not None
 
 
 def test_reading_a_posting_again_keeps_its_estimated_salary() -> None:
@@ -819,17 +871,30 @@ def test_reading_a_posting_again_keeps_its_estimated_salary() -> None:
     row = opp_repo.get_opportunity(row_id, data["seeker_id"])
     assert (row["comp_min"], row["comp_max"], row["comp_currency"]) == (50000, 60000, "EUR")
 
+    # Another role is priced again: the old estimate was for the old one.
+    vacancy = {**vacancy, "title": "Junior Analytics Engineer"}
+    watchlist.add_to_ranked_list(data["seeker_id"], data["campaign_id"], [vacancy])
+    row = opp_repo.get_opportunity(row_id, data["seeker_id"])
+    assert row["seniority"] == "junior" and not row["comp_is_stated"]
+    assert row["comp_max"] not in (None, 60000)
+
     # A stated bound replaces the whole estimate, not half of it.
     stated = {**vacancy, "salary_min": 70000}
     watchlist.add_to_ranked_list(data["seeker_id"], data["campaign_id"], [stated])
     row = opp_repo.get_opportunity(row_id, data["seeker_id"])
-    assert (row["comp_min"], row["comp_max"], row["comp_is_stated"]) == (70000, None, 1)
+    assert (row["comp_min"], row["comp_max"], row["comp_is_stated"]) == (70000, 70000, 1)
 
-    # The pass fills in the other bound: the posting did not change.
-    opp_repo.save_compensation(row_id, {"comp_max": 70000, "comp_currency": "EUR"})
-    opp_repo.save_scores(row_id, {"score": 0.123})
-    watchlist.add_to_ranked_list(data["seeker_id"], data["campaign_id"], [stated])
-    assert opp_repo.get_opportunity(row_id, data["seeker_id"])["score"] == 0.123
+    # Pricing filled in the other bound: the posting did not change, so both stay.
+    # The same for bounds a posting states the wrong way round.
+    for posting, bounds in (
+        (stated, (70000, 70000)),
+        ({**vacancy, "salary_min": 80000, "salary_max": 60000}, (60000, 80000)),
+    ):
+        watchlist.add_to_ranked_list(data["seeker_id"], data["campaign_id"], [posting])
+        opp_repo.save_scores(row_id, {"score": 0.123})
+        watchlist.add_to_ranked_list(data["seeker_id"], data["campaign_id"], [posting])
+        row = opp_repo.get_opportunity(row_id, data["seeker_id"])
+        assert (row["comp_min"], row["comp_max"], row["score"]) == (*bounds, 0.123)
 
 
 # ---------------------------------------------------------------------------

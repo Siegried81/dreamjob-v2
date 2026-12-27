@@ -231,6 +231,7 @@ def _resolve_mx(domain: str, timeout: float = 5.0) -> MXResult:
     except Exception as exc:  # noqa: BLE001 - every DNS failure mode is one answer
         mx_error = type(exc).__name__
         mx_unanswered = isinstance(exc, no_answer)
+        no_domain = isinstance(exc, dns.resolver.NXDOMAIN)
     try:
         resolver.resolve(domain, "A")
         return MXResult(has_mx=True, hosts=[domain], error=f"no MX ({mx_error}); A record used")
@@ -238,7 +239,7 @@ def _resolve_mx(domain: str, timeout: float = 5.0) -> MXResult:
         return MXResult(
             has_mx=False,
             error=f"{mx_error}/{type(exc).__name__}",
-            inconclusive=not isinstance(exc, dns.resolver.NXDOMAIN)
+            inconclusive=not (no_domain or isinstance(exc, dns.resolver.NXDOMAIN))
             and (mx_unanswered or isinstance(exc, no_answer)),
         )
 
@@ -519,7 +520,7 @@ def validate(
             if contact_id:
                 repo.set_validation(
                     contact_id, cached["result"], cached.get("detail"),
-                    checked_at=cached["checked_at"],
+                    checked_at=cached["checked_at"], email=address,
                 )
             return ValidationResult(
                 email=address,
@@ -632,7 +633,7 @@ def _finish(
     except Exception:  # noqa: BLE001 - caching must never fail a validation
         log.exception("Could not cache the validation verdict for %s", email)
     if contact_id:
-        repo.set_validation(contact_id, verdict, detail)
+        repo.set_validation(contact_id, verdict, detail, email=email)
     return result
 
 

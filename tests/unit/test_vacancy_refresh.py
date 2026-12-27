@@ -277,9 +277,9 @@ def test_a_new_posting_reaches_every_follower_and_is_announced_once(monkeypatch)
     calls: list[tuple[str, str, list[str]]] = []
     real_add = watchlist.add_to_ranked_list
 
-    def recording_add(seeker_id, campaign_id, vacancies):
+    def recording_add(seeker_id, campaign_id, vacancies, **kwargs):
         calls.append((seeker_id, campaign_id, [v["title"] for v in vacancies]))
-        return real_add(seeker_id, campaign_id, vacancies)
+        return real_add(seeker_id, campaign_id, vacancies, **kwargs)
 
     monkeypatch.setattr(watchlist, "add_to_ranked_list", recording_add)
     boards = FakeBoards({company: ["Analytics Engineer"]})
@@ -329,6 +329,49 @@ def test_an_edited_posting_is_offered_again_without_counting_as_new(monkeypatch)
     assert report["new_vacancies"] == 0 and report["opportunities_added"] == 1
     row = query_one("SELECT title, country FROM vacancy WHERE id = ?", (stored,))
     assert (row["title"], row["country"]) == ("Analytics Engineer", "BE")
+
+
+def test_an_edited_salary_reaches_only_the_campaigns_that_hold_the_posting(monkeypatch) -> None:
+    """The title and place are the same, so the posting is matched on its key."""
+    from dreamjob.db.connection import write_tx
+    from dreamjob.db.repositories import opportunities as opp_repo
+
+    holder = seed_campaign("ann@example.test")
+    other = seed_campaign("bob@example.test")
+    company = seed_company("Northwind")
+    follow(holder, company)
+    follow(other, company)
+    boards = FakeBoards({company: ["Analytics Engineer"]})
+    refresh(monkeypatch, boards)
+    vacancy_id = vacancy_id_for(company, "Analytics Engineer")
+    held = opp_repo.find_by_vacancy(holder["campaign_id"], vacancy_id)
+    deleted = opp_repo.find_by_vacancy(other["campaign_id"], vacancy_id)
+    opp_repo.delete_opportunities(other["seeker_id"], [deleted["id"]])
+    opp_repo.save_scores(held["id"], {"score": 0.123})
+
+    assert refresh(monkeypatch, boards)["opportunities_added"] == 0
+    assert opp_repo.find_by_vacancy(holder["campaign_id"], vacancy_id)["score"] == 0.123
+
+    with write_tx() as conn:
+        conn.execute("UPDATE vacancy SET salary_min = 60000 WHERE id = ?", (vacancy_id,))
+    report = refresh(monkeypatch, boards)
+
+    assert report["new_vacancies"] == 0 and report["opportunities_added"] == 0
+    row = opp_repo.find_by_vacancy(holder["campaign_id"], vacancy_id)
+    assert row["comp_min"] == 60000 and row["score"] not in (None, 0.123)
+    assert row["comp_confidence"] == 0.95, "the confidence of a stated salary"
+    assert opp_repo.find_by_vacancy(other["campaign_id"], vacancy_id) is None, "still deleted"
+
+    # A score lost on the way (a crash, a pricing error) comes back on the next pass.
+    from dreamjob.pipeline import compensation
+
+    def broken(*_args, **_kwargs):
+        raise RuntimeError("no price")
+
+    opp_repo.save_scores(held["id"], {"score": None})
+    monkeypatch.setattr(compensation, "enrich_opportunity", broken)
+    refresh(monkeypatch, boards)
+    assert opp_repo.find_by_vacancy(holder["campaign_id"], vacancy_id)["score"] is not None
 
 
 def test_a_failing_board_does_not_stop_the_next(monkeypatch) -> None:
@@ -424,3 +467,29 @@ def test_the_task_runs_every_ten_minutes_by_default(tmp_path: Path) -> None:
 
 def test_zero_switches_the_task_off(tmp_path: Path) -> None:
     assert _task_in_fresh_process(tmp_path, "0").endswith("False")
+
+
+def test_a_salary_past_the_old_bound_drops_that_bound() -> None:
+    from dreamjob.db.repositories import knowledge
+    from dreamjob.pipeline.knowledge_base import KnowledgeBaseWriter
+
+    posting = {
+        "title": "Analytics Engineer",
+        "company_name_raw": "Northwind",
+        "location": "Brussels",
+        "source_url": "https://jobs.example.test/1",
+    }
+    writer = KnowledgeBaseWriter(adapter_key="test")
+
+    def bounds(**salary):
+        [outcome] = [
+            o for o in writer.write_many([{"entity_type": "vacancy", "data": {**posting, **salary}}])
+            if o.entity_type == "vacancy"
+        ]
+        row = knowledge.get_vacancy(outcome.entity_id)
+        return row["salary_min"], row["salary_max"]
+
+    assert bounds(salary_min=60000, salary_max=80000) == (60000, 80000)
+    assert bounds(salary_min=65000) == (65000, 80000)
+    assert bounds(salary_min=90000) == (90000, None)
+    assert bounds(salary_max=70000) == (None, 70000)

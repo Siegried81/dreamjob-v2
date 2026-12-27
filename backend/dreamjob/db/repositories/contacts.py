@@ -228,7 +228,16 @@ def contact_by_email(email: str) -> dict | None:
     return query_one("SELECT * FROM contact WHERE lower(email) = ? LIMIT 1", (email.lower(),))
 
 
-def contact_for_company_email(company_id: str | None, email: str) -> dict | None:
+#: NFR-303: a row private to somebody else's campaign is no match for ``:seeker``.
+_MATCHABLE = (
+    "(:seeker IS NULL OR shareable = 1 OR owning_campaign_id IS NULL OR owning_campaign_id IN "
+    "(SELECT id FROM campaign WHERE job_seeker_id = :seeker))"
+)
+
+
+def contact_for_company_email(
+    company_id: str | None, email: str, *, job_seeker_id: str | None = None
+) -> dict | None:
     """The stored contact for one company and one address, or ``None``.
 
     ``(company_id, lower(email))`` is the identity ``upsert_contact`` uses, not
@@ -242,20 +251,22 @@ def contact_for_company_email(company_id: str | None, email: str) -> dict | None
     if not company_id:
         return contact_by_email(email)
     return query_one(
-        "SELECT * FROM contact WHERE company_id = ? AND lower(email) = ? "
-        "ORDER BY confidence DESC, collected_at DESC LIMIT 1",
-        (company_id, email.lower()),
+        f"SELECT * FROM contact WHERE company_id = :company AND lower(email) = :email "
+        f"AND {_MATCHABLE} ORDER BY confidence DESC, collected_at DESC LIMIT 1",
+        {"company": company_id, "email": email.lower(), "seeker": job_seeker_id},
     )
 
 
-def contact_for_company_linkedin(company_id: str | None, url: str) -> dict | None:
+def contact_for_company_linkedin(
+    company_id: str | None, url: str, *, job_seeker_id: str | None = None
+) -> dict | None:
     """The stored contact for one company and one LinkedIn URL, or ``None``."""
     if not company_id:
         return contact_by_linkedin(url)
     return query_one(
-        "SELECT * FROM contact WHERE company_id = ? AND lower(linkedin_url) = ? "
-        "ORDER BY confidence DESC, collected_at DESC LIMIT 1",
-        (company_id, url.lower()),
+        f"SELECT * FROM contact WHERE company_id = :company AND lower(linkedin_url) = :url "
+        f"AND {_MATCHABLE} ORDER BY confidence DESC, collected_at DESC LIMIT 1",
+        {"company": company_id, "url": url.lower(), "seeker": job_seeker_id},
     )
 
 
@@ -613,7 +624,7 @@ def count_visible_contacts(job_seeker_id: str) -> int:
     return int((row or {}).get("n") or 0)
 
 
-def upsert_contact(values: dict) -> tuple[str, bool]:
+def upsert_contact(values: dict, *, job_seeker_id: str | None = None) -> tuple[str, bool]:
     """Insert or refresh one contact, minimised to FR-306.  Returns ``(id, created)``.
 
     Identity is ``(company_id, lower(email))`` where there is a company, else
@@ -622,11 +633,15 @@ def upsert_contact(values: dict) -> tuple[str, bool]:
     companies' contact: ``contact_by_email`` used to match globally, so
     resolving company A returned company B's row and A's resolution pointed at a
     contact that was never A's.  A fresh address for A now creates A's own row
-    instead, and the same ``(company_id, lower(email))`` can never produce two
-    rows - two pairs already in the corpus are collapsed onto the most confident
+    instead, and the same ``(company_id, lower(email))`` never produces two rows
+    for one seeker - two pairs already in the corpus are collapsed onto the most confident
     row on the next upsert.  An existing objection is never overwritten: the
     row is left blocked (NFR-302) and its id returned so the caller can show
     why the contact is unavailable.
+
+    ``job_seeker_id`` is who the contact is for.  A row private to somebody
+    else's campaign is then neither changed nor returned: this seeker gets a row
+    of their own (NFR-303).
     """
     values = minimise(values)
     values.setdefault("collected_at", utcnow())
@@ -647,14 +662,22 @@ def upsert_contact(values: dict) -> tuple[str, bool]:
 
     existing: dict | None = None
     if values.get("email"):
-        existing = contact_for_company_email(company_id, values["email"])
+        existing = contact_for_company_email(
+            company_id, values["email"], job_seeker_id=job_seeker_id
+        )
     if existing is None and values.get("linkedin_url"):
-        existing = contact_for_company_linkedin(company_id, values["linkedin_url"])
+        existing = contact_for_company_linkedin(
+            company_id, values["linkedin_url"], job_seeker_id=job_seeker_id
+        )
     if existing is None and values.get("full_name") and company_id:
         existing = query_one(
-            "SELECT * FROM contact WHERE company_id = ? AND lower(full_name) = ? "
-            "AND (email IS NULL OR email = '') LIMIT 1",
-            (company_id, values["full_name"].lower()),
+            "SELECT * FROM contact WHERE company_id = :company AND lower(full_name) = :name "
+            f"AND (email IS NULL OR email = '') AND {_MATCHABLE} LIMIT 1",
+            {
+                "company": company_id,
+                "name": values["full_name"].lower(),
+                "seeker": job_seeker_id,
+            },
         )
 
     if existing is None:
@@ -669,12 +692,22 @@ def upsert_contact(values: dict) -> tuple[str, bool]:
     # NFR-303: a campaign-scoped row never widens its own scope on refresh.
     if existing.get("shareable") == 0:
         merged.pop("shareable", None)
+    if merged.get("email") and merged["email"] != (existing.get("email") or "").strip().lower():
+        # The stored verdict was about the address being replaced.
+        for column in ("email_validation", "email_validation_detail", "email_validated_at"):
+            merged.setdefault(column, None)
+        merged.setdefault("email_uncertain", 0)
     update_row("contact", existing["id"], merged)
     return existing["id"], False
 
 
 def set_validation(
-    contact_id: str, result: str, detail: dict | None = None, *, checked_at: str | None = None
+    contact_id: str,
+    result: str,
+    detail: dict | None = None,
+    *,
+    checked_at: str | None = None,
+    email: str | None = None,
 ) -> None:
     """Store the FR-304 verdict and keep FR-303 uncertainty in step.
 
@@ -683,18 +716,23 @@ def set_validation(
     leaves the flag set.  The method is read from the row rather than imported
     from :mod:`dreamjob.pipeline.email_patterns`, which would be a circular
     import; ``'pattern_inference'`` is the literal FR-303 label either way.
+
+    ``email`` is the address that was checked.  Nothing is written when the
+    contact has another one by now, in the same statement as the write, so a
+    verdict never lands on an address it is not about.
     """
-    row = query_one("SELECT email_source_method FROM contact WHERE id = ?", (contact_id,))
-    method = (row or {}).get("email_source_method")
-    uncertain = 1 if method == "pattern_inference" and result != "valid" else 0
-    update_row(
-        "contact",
-        contact_id,
+    execute(
+        "UPDATE contact SET email_validation = :result, email_validation_detail = :detail, "
+        "email_validated_at = :checked, email_uncertain = CASE "
+        "WHEN email_source_method = 'pattern_inference' AND :result <> 'valid' "
+        "THEN 1 ELSE 0 END "
+        "WHERE id = :id AND (:email IS NULL OR lower(trim(email)) = :email)",
         {
-            "email_validation": result,
-            "email_validation_detail": to_json(detail) if detail else None,
-            "email_validated_at": checked_at or utcnow(),
-            "email_uncertain": uncertain,
+            "id": contact_id,
+            "result": result,
+            "detail": to_json(detail) if detail else None,
+            "checked": checked_at or utcnow(),
+            "email": email,
         },
     )
 
