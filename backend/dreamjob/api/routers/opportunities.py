@@ -833,9 +833,13 @@ def rescore_one(seeker: Seeker, opportunity_id: str, use_llm: bool = True) -> di
         if client.settings.deepseek_api_key or client.settings.local_llm_base_url:
             llm = client
     columns = scoring.score_opportunity(opportunity, ctx, llm=llm)
-    repo.save_scores(
+    if not repo.save_scores(
         opportunity_id, columns, job_seeker_id=seeker.id, scored=opportunity
-    )
+    ):
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            "this opportunity was edited while it was being scored; score it again",
+        )
     return _present(_opportunity_or_404(opportunity_id, seeker.id), seeker.locale)
 
 

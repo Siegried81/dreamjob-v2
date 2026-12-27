@@ -553,7 +553,8 @@ class KnowledgeBaseWriter:
         """
         merged = _merge(existing, data)
         low, high = ({**existing, **merged}.get(k) for k in ("salary_min", "salary_max"))
-        if low and high and low > high and not (data.get("salary_min") and data.get("salary_max")):
+        one_bound = bool(data.get("salary_min")) != bool(data.get("salary_max"))
+        if low and high and low > high and one_bound:
             # The new bound passed the old one, which the posting no longer states.
             merged["salary_max" if data.get("salary_min") else "salary_min"] = None
         # FR-184: a merge enriches the posting we already hold, it does

@@ -228,9 +228,10 @@ def contact_by_email(email: str) -> dict | None:
     return query_one("SELECT * FROM contact WHERE lower(email) = ? LIMIT 1", (email.lower(),))
 
 
-#: NFR-303: a row private to somebody else's campaign is no match for ``:seeker``.
+#: NFR-303: a row private to somebody else's campaign is no match for ``:seeker``,
+#: and no private row is a match for a caller that acts for nobody in particular.
 _MATCHABLE = (
-    "(:seeker IS NULL OR shareable = 1 OR owning_campaign_id IS NULL OR owning_campaign_id IN "
+    "(shareable = 1 OR owning_campaign_id IS NULL OR owning_campaign_id IN "
     "(SELECT id FROM campaign WHERE job_seeker_id = :seeker))"
 )
 
@@ -641,7 +642,8 @@ def upsert_contact(values: dict, *, job_seeker_id: str | None = None) -> tuple[s
 
     ``job_seeker_id`` is who the contact is for.  A row private to somebody
     else's campaign is then neither changed nor returned: this seeker gets a row
-    of their own (NFR-303).
+    of their own (NFR-303).  Without it, no private row is, so the owner of one
+    then sees a shared row beside it.
     """
     values = minimise(values)
     values.setdefault("collected_at", utcnow())

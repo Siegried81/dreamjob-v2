@@ -804,11 +804,11 @@ def test_a_score_of_the_old_wording_is_not_stored_on_the_new_one(monkeypatch) ->
     report = scoring.ScoringReport(campaign_id=data["campaign_id"])
 
     opp_repo.update_opportunity(row_id, {"title": "New title"})
-    scoring._score_one(read, None, None, data["seeker_id"], report)
+    assert scoring._score_one(read, None, None, data["seeker_id"], report) is None
     assert opp_repo.get_opportunity(row_id, data["seeker_id"])["score"] is None
 
     read = opp_repo.get_opportunity(row_id, data["seeker_id"])
-    scoring._score_one(read, None, None, data["seeker_id"], report)
+    assert scoring._score_one(read, None, None, data["seeker_id"], report) == {"score": 0.123}
     assert opp_repo.get_opportunity(row_id, data["seeker_id"])["score"] == 0.123
 
     # A salary stated meanwhile is an edit too.
@@ -822,6 +822,31 @@ def test_a_score_of_the_old_wording_is_not_stored_on_the_new_one(monkeypatch) ->
     opp_repo.save_compensation(row_id, {"comp_max": 70000})
     scoring._score_one(read, None, None, data["seeker_id"], report)
     assert opp_repo.get_opportunity(row_id, data["seeker_id"])["score"] == 0.123
+
+
+def test_a_rescore_that_stored_nothing_does_not_answer_ok(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from dreamjob.api.routers import opportunities as router
+    from dreamjob.db.repositories import opportunities as opp_repo
+    from fastapi import HTTPException
+
+    data = seed()
+    row_id = opp_repo.create_opportunity(
+        data["seeker_id"], data["campaign_id"], {"kind": "vacancy", "title": "Old title"}
+    )
+
+    def edited_meanwhile(*_a, **_k) -> dict:
+        opp_repo.update_opportunity(row_id, {"title": "New title"})
+        return {"score": 0.123}
+
+    monkeypatch.setattr(router.comp_mod, "enrich_opportunity", lambda *_a, **_k: None)
+    monkeypatch.setattr(router.scoring, "score_opportunity", edited_meanwhile)
+    seeker = SimpleNamespace(id=data["seeker_id"], locale="en")
+    with pytest.raises(HTTPException) as refused:
+        router.rescore_one(seeker, row_id, use_llm=False)
+    assert refused.value.status_code == 409
+    assert opp_repo.get_opportunity(row_id, data["seeker_id"])["score"] is None
 
 
 def test_a_new_posting_is_priced_before_it_is_scored() -> None:

@@ -533,23 +533,23 @@ def create_opportunity(job_seeker_id: str, campaign_id: str, values: dict) -> st
 def update_opportunity(
     opportunity_id: str, values: dict, *, job_seeker_id: str | None = None,
     unchanged: dict[str, Any] | None = None,
-) -> None:
+) -> bool:
     """Update one opportunity, filtering on its owner whenever the caller knows it.
 
     ``opportunity`` is private (FR-101), so the owner belongs in the ``WHERE``
     clause and not in a promise the caller made earlier.  The parameter is
     optional because the pipeline reaches rows it has already read through an
     owner-filtered query.  ``unchanged`` holds column values the row must still
-    have for the write to happen.
+    have for the write to happen; the answer is ``False`` when it did not.
     """
     if not values:
-        return
+        return False
     unchanged = unchanged or {}
     payload = {**values, "updated_at": utcnow()}
     if not job_seeker_id and not unchanged:
         update_row("opportunity", opportunity_id, payload)
         invalidate_active_seeker_cache()
-        return
+        return True
     encoded = {k: (to_json(v) if isinstance(v, dict | list) else v) for k, v in payload.items()}
     check_identifiers({**encoded, **unchanged})
     assignments = ", ".join(f"{k}=:{k}" for k in encoded)
@@ -558,12 +558,13 @@ def update_opportunity(
     encoded |= {f"__was_{k}": v for k, v in unchanged.items()}
     same = "".join(f" AND {k} IS :__was_{k}" for k in unchanged)
     with write_tx() as conn:
-        conn.execute(
+        written = conn.execute(
             f"UPDATE opportunity SET {assignments} "
             f"WHERE id = :__id AND (:__seeker IS NULL OR job_seeker_id = :__seeker){same}",
             encoded,
-        )
+        ).rowcount
     invalidate_active_seeker_cache()
+    return written > 0
 
 
 def upsert_synthesised(
@@ -633,13 +634,14 @@ def save_scores(
     *,
     job_seeker_id: str | None = None,
     scored: dict | None = None,
-) -> None:
+) -> bool:
     """Write sub-scores only.  Never touches manual order or user state (FR-284).
 
     ``scored`` is the row the scorer read.  A run lasts minutes, so the posting
     may have been edited since: the score is then dropped, not stored on wording
-    it is not about.  An estimated salary, or the missing end of a stated one, is
-    left out of the comparison, because the pricing pass may fill it in meanwhile.
+    it is not about, and the answer is ``False``.  An estimated salary, or the
+    missing end of a stated one, is left out of the comparison, because the
+    pricing pass may fill it in meanwhile.
     """
     unchanged: dict[str, Any] = {}
     if scored:
@@ -648,7 +650,7 @@ def save_scores(
         if scored.get("comp_is_stated"):
             stated = ("comp_min", "comp_max", "comp_currency")
             unchanged |= {f: scored[f] for f in stated if scored.get(f) is not None}
-    update_opportunity(
+    return update_opportunity(
         opportunity_id,
         _restrict(values, SCORE_FIELDS),
         job_seeker_id=job_seeker_id,

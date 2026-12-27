@@ -819,6 +819,31 @@ def test_one_company_can_be_walked_by_id(monkeypatch: pytest.MonkeyPatch) -> Non
     assert repo.get_resolution(company_id)["status"] == "reachable"
 
 
+def test_the_ladder_leaves_a_private_contact_alone(monkeypatch: pytest.MonkeyPatch) -> None:
+    """NFR-303: the same address, found on the open web, gets a shared row."""
+    _offline(monkeypatch)
+    seed = _seeker()
+    company_id = _company("Acme Data BV", domain="acme-data.example")
+    _vacancy(company_id, application_channel="email", application_target="jobs@acme-data.example")
+    private_id, _ = contacts_repo.upsert_contact(
+        {
+            "company_id": company_id,
+            "email": "jobs@acme-data.example",
+            "shareable": 0,
+            "owning_campaign_id": seed["campaign_id"],
+        }
+    )
+    before = contacts_repo.get_contact(private_id)
+    outcome = asyncio.run(
+        pipeline.resolve_company_by_id(
+            company_id, crawl_site=False, derive_domains=False, allow_generic=False
+        )
+    )
+    assert outcome.reachable
+    assert outcome.contact_id != private_id
+    assert contacts_repo.get_contact(private_id) == before
+
+
 def test_the_resolution_work_row_carries_the_ladder_inputs() -> None:
     company_id = _company("Acme Data BV", domain="acme-data.example")
     row = repo.company_for_resolution(company_id)

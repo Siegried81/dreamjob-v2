@@ -546,6 +546,11 @@ def test_a_hiring_area_of_several_countries_is_not_one_of_them(
         ("Location: Remote", "BE"),
         ("Our location in Berlin: a great office", "BE"),
         ("We serve clients in Germany.", "BE"),
+        # The label starts within the part that is read, the place ends after it.
+        ("x" * 1483 + "\nLocation: Paris, Texas, United States", "US"),
+        ("x" * 1600 + "\nLocation: Berlin", "BE"),
+        # Markup counts towards that part, though it is gone from the text.
+        ("<b></b>" * 300 + "<p>We build.</p><p>Location: Berlin</p>", "BE"),
     ],
 )
 def test_an_advert_without_a_place_is_read_before_the_employer_decides(

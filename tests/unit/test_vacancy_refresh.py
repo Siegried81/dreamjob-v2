@@ -493,3 +493,6 @@ def test_a_salary_past_the_old_bound_drops_that_bound() -> None:
     assert bounds(salary_min=65000) == (65000, 80000)
     assert bounds(salary_min=90000) == (90000, None)
     assert bounds(salary_max=70000) == (None, 70000)
+    # Stored the wrong way round, then read again with no salary: nothing is lost.
+    assert bounds(salary_min=80000, salary_max=60000) == (80000, 60000)
+    assert bounds() == (80000, 60000)

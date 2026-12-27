@@ -633,11 +633,14 @@ _PLACE_LABEL_RE = re.compile(
 )
 
 
-def place_in_text(description: str | None) -> str | None:
+def place_in_text(description: str | None, within: int) -> str | None:
     """What the advert writes after "Location:", for a source whose own location
-    field is empty."""
+    field is empty.  The label must start in the first ``within`` characters, markup
+    included; the place is read whole, since "Paris" cut from "Paris, Texas" is
+    another one."""
     match = _PLACE_LABEL_RE.search(html_to_text(description))
-    return match.group(1).strip() if match else None
+    limit = len(html_to_text((description or "")[:within]))
+    return match.group(1).strip() if match and match.start() < limit else None
 
 
 _EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]{2,}")

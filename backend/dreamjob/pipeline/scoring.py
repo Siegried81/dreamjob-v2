@@ -2423,7 +2423,7 @@ class ScoringReport:
                 "back to the deterministic dream fit"
             )
         if self.failed:
-            parts.append(f"{self.failed} row(s) could not be scored at all")
+            parts.append(f"{self.failed} row(s) failed or were edited during the run, and got no new score")
         if self.not_scored:
             left = "opportunity was" if self.not_scored == 1 else "opportunities were"
             parts.append(
@@ -2673,17 +2673,20 @@ def _score_one(
     job_seeker_id: str,
     report: ScoringReport,
 ) -> dict[str, Any] | None:
-    """Score and store one row; one bad row must never stop the run."""
+    """Score and store one row; one bad row must never stop the run.
+
+    ``None`` when nothing was stored, a posting edited meanwhile included.
+    """
     try:
         columns = score_opportunity(opportunity, ctx, llm=llm)
     except Exception as exc:  # noqa: BLE001 - one bad row must not stop the run
         log.exception("Scoring failed for opportunity %s", opportunity.get("id"))
         report.errors.append(f"{opportunity.get('id')}: {exc}")
         return None
-    repo.save_scores(
+    written = repo.save_scores(
         opportunity["id"], columns, job_seeker_id=job_seeker_id, scored=opportunity
     )
-    return columns
+    return columns if written else None
 
 
 # ---------------------------------------------------------------------------

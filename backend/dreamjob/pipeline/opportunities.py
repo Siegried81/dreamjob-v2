@@ -333,7 +333,7 @@ def normalise_vacancy(
         # at a firm that mostly hires in Belgium is not a Belgian one.
         "country": (
             vacancy.get("country")
-            or sole_country(vacancy.get("location") or place_in_text(head))
+            or sole_country(vacancy.get("location") or place_in_text(description, within=len(head)))
             or (company or {}).get("country")
             or None
         ),
