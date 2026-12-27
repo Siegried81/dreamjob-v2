@@ -857,7 +857,7 @@ fill a limited pass. The contact pass follows the same 3 days, and so does a
 timeout already stored as `no_mx`.
 
 An e-mail address is no longer `invalid` when the DNS was silent: it is
-`unknown`, or `risky` for a shared mailbox. So `no_mx` and `invalid` counts go
+`unknown`, shared mailbox or not (see 2026-12-27). So `no_mx` and `invalid` counts go
 down, and `unreachable` goes up.
 
 ## 2026-12-26: the email written without a model quotes whole sentences
@@ -868,3 +868,24 @@ Benelux tech"). It now takes the first paragraph, ended by a blank line or a
 bullet, up to 400 characters. A longer one is cut after a whole sentence, or
 after a whole word when its first sentence alone is longer. Emails already
 generated keep their text until they are regenerated.
+
+## 2026-12-27: what a silent DNS, a failed search and an edited posting mean
+
+An address whose domain got no DNS answer is `unknown`, a shared mailbox such as
+`jobs@` included. It was `risky`, which can be sent to. That verdict is never
+served from the cache: the DNS is asked again each time.
+
+A company found `unreachable` while the DNS was silent for one of its candidate
+domains is offered to the contact passes again after 3 days, not 14. The new
+question skips the MX cache, where an old timeout can still be stored as "no mail".
+
+An Actiris page needs every keyword search to answer. When one fails, the page
+is an error with no advert, instead of a page missing that keyword's adverts.
+
+An edited posting that already has an opportunity is scored again on its new
+wording, and the model's opinion of the old one is dropped. It is still not
+counted as new.
+
+A town followed by an American state is American: "Dublin, Ohio", "Berlin,
+Connecticut". States and codes that can also be a town or a country (Georgia,
+New York, Washington, CO, DE, IN) don't count.

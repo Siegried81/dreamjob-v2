@@ -122,7 +122,7 @@ DOMAIN_PROBE_MAX_AGE_DAYS = 30
 RESOLUTION_MAX_AGE_DAYS = 14
 #: A domain that simply did not answer is retried sooner than one that was
 #: judged: "no answer" is usually the network, not the company.
-UNREACHABLE_RETRY_DAYS = 3
+UNREACHABLE_RETRY_DAYS = repo.UNREACHABLE_RETRY_DAYS
 
 #: How long one company's resolution may run before the pass gives up on it.
 #: ``asyncio.as_completed`` waits for every task, so a site that accepted the
@@ -415,8 +415,8 @@ def company_named_on_page(
     return decision.confirmed, decision.reason
 
 
-def probe_is_fresh(row: dict[str, Any] | None) -> bool:
-    """Whether a stored probe still answers for its domain.
+def probe_was_silent(row: dict[str, Any] | None) -> bool:
+    """Whether a stored probe got no answer, rather than a refusal.
 
     A ``no_mx`` whose evidence is a silent DNS is only as good as an
     ``unreachable``: rows written before the two were told apart say so.
@@ -424,12 +424,18 @@ def probe_is_fresh(row: dict[str, Any] | None) -> bool:
     if not row:
         return False
     evidence = str(row.get("evidence") or "")
-    silent = row.get("outcome") == "unreachable" or (
+    return row.get("outcome") == "unreachable" or (
         row.get("outcome") == "no_mx"
         and ("LifetimeTimeout" in evidence or "NoNameservers" in evidence)
         and not evidence.endswith("/NXDOMAIN")
     )
-    window = UNREACHABLE_RETRY_DAYS if silent else DOMAIN_PROBE_MAX_AGE_DAYS
+
+
+def probe_is_fresh(row: dict[str, Any] | None) -> bool:
+    """Whether a stored probe still answers for its domain."""
+    if not row:
+        return False
+    window = UNREACHABLE_RETRY_DAYS if probe_was_silent(row) else DOMAIN_PROBE_MAX_AGE_DAYS
     return _age_days(row.get("last_probed_at")) < window
 
 
@@ -471,7 +477,8 @@ async def confirm_domain(
             domain, cached["outcome"], cached.get("evidence") or "", from_cache=True
         )
 
-    mx = await asyncio.to_thread(validation.mx_for, domain)
+    # The MX cache can still hold that silence as "no mail": ask the DNS again.
+    mx = await asyncio.to_thread(validation.mx_for, domain, force=probe_was_silent(cached))
     if not mx.has_mx:
         verdict = DomainVerdict(domain, mx.refusal, mx.error or "no mail exchanger")
         await asyncio.to_thread(

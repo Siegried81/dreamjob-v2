@@ -881,7 +881,7 @@ class LLMClient:
                         if provider == "local"
                         else self.timeout
                     )
-                    refused: list[float] = []  # the wait each rate-limited key asked for
+                    refused: list[float | None] = []  # each limited key's wait, None if unnamed
                     with httpx.Client(timeout=timeout) as client:
                         for key in keys:
                             resp = client.post(
@@ -895,7 +895,7 @@ class LLMClient:
                             if resp.status_code not in _KEY_SPECIFIC_STATUSES:
                                 break
                             if resp.status_code == 429:
-                                refused.append(retry_after_seconds(resp) or 0.0)
+                                refused.append(retry_after_seconds(resp))
                         if (
                             resp.status_code == 400
                             and not budget_retried
@@ -920,7 +920,7 @@ class LLMClient:
                                 json=payload,
                             )
                             if resp.status_code == 429:
-                                refused.append(retry_after_seconds(resp) or 0.0)
+                                refused.append(retry_after_seconds(resp))
                     if resp.status_code == 413:
                         # The same request is refused the same way every time,
                         # so it is neither retried nor sent with another key.
@@ -933,7 +933,11 @@ class LLMClient:
                     # The doubled try above can be refused before the last key was
                     # called: then the short backoff is enough, a key is still free.
                     all_tried = resp.status_code == 429 and key == keys[-1]
-                    asked = min(refused, default=0.0) if all_tried else 0.0
+                    known = [wait for wait in refused if wait is not None]
+                    asked = min(known, default=0.0) if all_tried else 0.0
+                    if asked > _RATE_LIMIT_WAIT_MAX and None in refused:
+                        # A key that named no delay may be free again soon.
+                        asked = 0.0
                     if asked > _RATE_LIMIT_WAIT_MAX:
                         last_detail = error_detail(resp)
                         last_error = LLMError(

@@ -152,6 +152,31 @@ def test_a_key_not_tried_yet_is_used_before_giving_up(monkeypatch) -> None:
     assert slept == [2], "the short backoff, not k1's 14 minutes"
 
 
+NO_DELAY_BODY = {"error": {"message": "Rate limit reached.", "code": "rate_limit_exceeded"}}
+
+
+@pytest.mark.parametrize(
+    ("bodies", "waited"),
+    [((RATE_BODY, NO_DELAY_BODY), 33.78), ((NO_DELAY_BODY, RATE_BODY), 33.78),
+     ((DAY_BODY, NO_DELAY_BODY), 2)],
+)
+def test_a_key_that_names_no_delay_does_not_hide_the_one_that_does(
+    monkeypatch, bodies, waited
+) -> None:
+    import dreamjob.llm.client as client_mod
+
+    slept: list[float] = []
+    replies = [*(_Status(429, body) for body in bodies), _Response(ANSWER)]
+    monkeypatch.setattr(client_mod.httpx, "Client", _per_call(replies, []))
+    monkeypatch.setattr(client_mod.time, "sleep", slept.append)
+
+    _client(**MODELS, deepseek_api_key_2="k2").complete(
+        "classify.employer_kind", "s", "u", retries=1
+    )
+
+    assert slept == [waited]
+
+
 @pytest.mark.parametrize("order", [(RATE_BODY, DAY_BODY), (DAY_BODY, RATE_BODY)])
 def test_the_key_that_frees_up_first_sets_the_wait(monkeypatch, order) -> None:
     import dreamjob.llm.client as client_mod

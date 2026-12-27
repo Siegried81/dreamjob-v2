@@ -566,6 +566,14 @@ def test_a_list_of_towns_is_not_the_one_foreign_country_in_it() -> None:
 
     assert country_from_location("Berlin, Hamburg, München, Spanien") == "DE"
     assert country_from_location("Dublin, Ohio, United States") == "US"
+    american = "Berlin, Connecticut; Hamburg, New York; United States"
+    assert country_from_location(american) == "US"
+    assert country_from_location("Dublin, OH") == "US"
+    # New York is a town of the list here, not the state Paris is in.
+    assert country_from_location("Paris, New York, London") == "FR"
+    assert country_from_location("Berlin, DE") == "DE"
+    assert country_from_location("Amsterdam, NH") == "NL"
+    assert country_from_location("London, Virginia Water") == "GB"
 
 
 @pytest.mark.parametrize(

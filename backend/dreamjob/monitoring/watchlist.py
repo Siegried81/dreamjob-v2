@@ -358,6 +358,7 @@ def add_to_ranked_list(
     directive_set = dir_mod.coerce_directive_set(directive_row) if directive_row else None
 
     added: list[str] = []
+    to_score: list[str] = []
     for vacancy in vacancies:
         company = opp_repo.get_company(vacancy["company_id"]) if vacancy.get("company_id") else None
         record = opp_pipeline.normalise_vacancy(vacancy, company)
@@ -373,19 +374,33 @@ def add_to_ranked_list(
         )
         if created:
             added.append(opportunity_id)
+        elif any(
+            (record.get(field) or None) != (existing.get(field) or None)
+            for field in ("title", "description", "location")
+        ):
+            # The posting was edited: the score and the model's opinion of its old
+            # wording are dropped, and the row is not reported as new.
+            opp_repo.save_scores(
+                opportunity_id,
+                {"score": None, "score_detail": None, "rationale": None},
+                job_seeker_id=job_seeker_id,
+            )
+        elif existing.get("score") is not None:
+            continue
+        to_score.append(opportunity_id)
 
     # A watched company's new vacancy is added to the ranked list, and "ranked"
     # has to mean scored: an unscored row sorts to the bottom of the list and
     # reads as broken (FR-401, FR-281).  Scoring the rows it just added keeps
     # the promise that a new opportunity is scored when it appears, without
     # recomputing the campaign's whole backlog from a watch check.
-    if added:
+    if to_score:
         try:
             from dreamjob.pipeline import scoring as scoring_mod  # noqa: PLC0415
 
-            scoring_mod.score_unscored(job_seeker_id, campaign_id, only_ids=added)
+            scoring_mod.score_unscored(job_seeker_id, campaign_id, only_ids=to_score)
         except Exception:  # noqa: BLE001 - a scoring failure must not fail the watch
-            log.exception("Could not score %d newly-added watched vacancy(ies)", len(added))
+            log.exception("Could not score %d watched vacancy(ies)", len(to_score))
     return added
 
 

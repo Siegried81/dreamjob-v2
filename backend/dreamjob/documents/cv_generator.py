@@ -78,7 +78,18 @@ _POINTER = r"(?:see|voir|zie|siehe) (?:page|pagina|Seite) \d+"
 _PAGE_POINTER = re.compile(
     rf"(?<!\s)\s*\(\s*{_POINTER}\s*\)|(?<![\s:,;])[\s:,;]*\b{_POINTER}(?=\s*(?:[.,;:)]|$))", re.I
 )
-_SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+(?=[A-ZÀ-ÖØ-Þ0-9])")
+#: Shortened words a name, a figure or an example follows, in the five languages:
+#: their full stop ends no sentence.
+_SHORTENED = (
+    "Dr", "dr", "Mr", "Mrs", "Ms", "Prof", "prof", "St", "M", "MM", "Mme", "Mlle",
+    "Dhr", "dhr", "Mevr", "mevr", "Mw", "mw", "Ir", "ir", "Ing", "ing", "Drs", "drs",
+    "Sr", "Sra", "Dra", "Hr", "Fr", "Dipl", "e.g", "i.e", "z.B", "z. B", "p.ex", "p. ex",
+    "bijv", "bzw", "vs", "ca",
+)
+_SENTENCE_SPLIT = re.compile(
+    r"(?<=[.!?])" + "".join(rf"(?<!\b{re.escape(word)}\.)" for word in _SHORTENED)
+    + r"\s+(?=[A-ZÀ-ÖØ-Þ0-9])"
+)
 
 
 # ---------------------------------------------------------------------------

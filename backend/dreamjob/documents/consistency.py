@@ -85,7 +85,9 @@ _NUMBER_RE = re.compile(r"\d+(?:[ .,]\d{3})*(?:[.,]\d+)?")
 #: "95 %".  A currency code or a multiplier (EUR45, x10) does state a figure.
 _NAME_WITH_DIGITS_RE = re.compile(
     r"(?<![^\W_])(?!(?:eur|usd|gbp|chf|sek|dkk|nok|pln|czk|huf|ron|bgn|try|cad|aud|jpy|cny|inr"
-    r"|sgd|hkd|nzd|aed|sar|qar|ils|zar|mad|brl|mxn|krw|uah|rsd|x)\d)[^\W\d_]+\d\w*(?:[.,]\d+)*",
+    r"|sgd|hkd|nzd|aed|sar|qar|ils|zar|mad|brl|mxn|krw|uah|rsd"
+    r"|isk|hrk|egp|kes|ngn|tnd|dzd|ghs|xof|xaf|thb|idr|myr|vnd|twd|pkr|clp|kwd|bhd|omr|jod"
+    r"|x)\d)[^\W\d_]+\d\w*(?:[.,]\d+)*",
     re.IGNORECASE,
 )
 _EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+")

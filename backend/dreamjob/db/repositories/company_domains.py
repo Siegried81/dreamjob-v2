@@ -32,7 +32,7 @@ CANDIDATE_TABLE = "company_domain_candidate"
 #: than the outcome, because the reason names the DNS error
 #: (``<MX error>/<A error>``) and the outcome does not; an ``NXDOMAIN`` on the
 #: second question is an answer.
-_UNANSWERED = (
+DNS_UNANSWERED = (
     "k.outcome IN ('no_mx', 'unreachable')"
     " AND (k.reason LIKE '%LifetimeTimeout%' OR k.reason LIKE '%NoNameservers%'"
     "      OR k.reason LIKE 'DNS lookup failed%')"
@@ -46,7 +46,7 @@ def dns_unanswered(company_id: str) -> bool:
     Such a verdict is worth asking again within days, not after a month.
     """
     return query_one(
-        f"SELECT 1 AS hit FROM {CANDIDATE_TABLE} k WHERE k.company_id = ? AND {_UNANSWERED}",
+        f"SELECT 1 AS hit FROM {CANDIDATE_TABLE} k WHERE k.company_id = ? AND {DNS_UNANSWERED}",
         (company_id,),
     ) is not None
 
@@ -80,7 +80,7 @@ def companies_without_domain(
             "  WHERE r.company_id = co.id AND r.resolved_at >= ?"
             "  AND NOT (r.resolved_at < ? AND EXISTS ("
             f"   SELECT 1 FROM {CANDIDATE_TABLE} k"
-            f"    WHERE k.company_id = co.id AND {_UNANSWERED})))"
+            f"    WHERE k.company_id = co.id AND {DNS_UNANSWERED})))"
         )
         # Without ``include_resolved`` any verdict counts, however old.
         params += [resolved_before if include_resolved else "", unanswered_before or ""]

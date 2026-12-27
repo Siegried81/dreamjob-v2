@@ -198,7 +198,8 @@ class ActirisAdapter(VacancySourceAdapter):
     # -- fetch (IR-102, FR-182, FR-185) -------------------------------------
     async def fetch(self, item: PlanItem) -> list[RawRecord]:
         query = self.native_query(item)
-        per_page = min(OFFERS_PER_PAGE, int(query.get("offers_per_page") or OFFERS_PER_PAGE))
+        per_page = int(query.get("offers_per_page") or OFFERS_PER_PAGE)
+        per_page = max(1, min(OFFERS_PER_PAGE, per_page))
         page = requested_page(query) or 1
         max_age = int(query.get("max_age_days") or DEFAULT_MAX_AGE_DAYS)
 
@@ -207,6 +208,10 @@ class ActirisAdapter(VacancySourceAdapter):
         for keyword in keywords:
             for offer in await self._search(keyword, max_age):
                 found.setdefault(str(offer["reference"]), offer)
+        if 0 < self.fetch_outcome.ok < len(keywords):
+            # A page is a slice of every search together: with one missing, the
+            # slices move and the next pages skip offers.
+            raise SourceUnavailable(f"[{self.key}] {self.fetch_outcome.summary()}")
         # Newest first, then the highest reference, so a page is the same slice
         # whichever keyword found an offer first.
         offers = sorted(
@@ -217,9 +222,6 @@ class ActirisAdapter(VacancySourceAdapter):
         window = offers[(page - 1) * per_page : page * per_page]
         if not window:
             log.info("[%s] page %d is past the end of %d offers", self.key, page, len(offers))
-            if 0 < self.fetch_outcome.ok < len(keywords):
-                # The search that failed may be the one that had the offers.
-                raise SourceUnavailable(f"[{self.key}] {self.fetch_outcome.summary()}")
             # Every search answered, in a form still understood: not a broken parser.
             self.record_stated_empty(self.fetch_outcome.ok)
             return self.settle([])

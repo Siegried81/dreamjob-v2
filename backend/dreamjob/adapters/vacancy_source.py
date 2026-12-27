@@ -563,11 +563,26 @@ _CITY_COUNTRY = {
 _FRENCH_COMPOUND = r"(?!-(?:croix|en|sur|les|lès)\b)"
 
 
+#: What makes the town before it an American one: "Berlin, Connecticut",
+#: "Dublin, OH".  Left out because a list of towns or a country is meant as
+#: often: Georgia, New York, Washington, and codes such as DE, IN or NH (Noord-Holland).
+_AMERICAN_STATE = (
+    r"\s*,\s*(?:(?i:alabama|alaska|arizona|arkansas|california|colorado|connecticut|delaware"
+    r"|florida|hawaii|idaho|illinois|indiana|iowa|kansas|kentucky|louisiana|maine|maryland"
+    r"|massachusetts|michigan|minnesota|mississippi|missouri|montana|nebraska|nevada"
+    r"|new hampshire|new jersey|new mexico|north carolina|north dakota|ohio|oklahoma|oregon"
+    r"|pennsylvania|rhode island|south carolina|south dakota|tennessee|texas|utah|vermont"
+    r"|virginia(?! water)|west virginia|wisconsin|wyoming)"
+    r"|AZ|CT|FL|IL|KY|MD|MI|MO|NC|NJ|OH|PA|TN|TX|VA|WI)\b"
+)
+
+
 def _countries_named(text: str) -> list[str]:
     """Every country ``text`` names, or those of its towns when it names none.
 
     A country next to several towns that are all elsewhere is one more entry of
     a list, so the towns count too: "Berlin, Hamburg, Spanien" is Germany first.
+    A town named with its American state is American.
     """
     lowered = text.lower().replace("northern ireland", "united kingdom")
     lowered = lowered.replace("new mexico", "united states")
@@ -579,7 +594,8 @@ def _countries_named(text: str) -> list[str]:
     ):
         codes.append("US")
     towns = [
-        code for city, code in _CITY_COUNTRY.items()
+        "US" if re.search(rf"\b(?i:{re.escape(city)}){_AMERICAN_STATE}", text) else code
+        for city, code in _CITY_COUNTRY.items()
         if re.search(rf"\b{re.escape(city)}\b{_FRENCH_COMPOUND}", lowered)
     ]
     if not codes or (len(towns) > 1 and not set(towns) & set(codes)):

@@ -300,6 +300,9 @@ ACCEPTED = "accepted"
 REJECTED = "rejected"
 INCONCLUSIVE = "inconclusive"
 
+#: The reason stored when no DNS server answered for the domain.
+DNS_SILENT = "the DNS did not answer for this domain"
+
 
 @dataclass
 class ProbeResult:
@@ -535,8 +538,10 @@ def validate(
     mx = mx_for(domain, force=force)
     detail["mx"] = {"ok": mx.has_mx, "hosts": mx.hosts[:3], "note": mx.error}
     if mx.inconclusive:
-        detail["reason"] = "the DNS did not answer for this domain"
-        return _finish(address, RISKY if role else UNKNOWN, detail, contact_id)
+        # Nothing says the domain takes mail at all, so not even a shared
+        # mailbox is sendable yet.
+        detail["reason"] = DNS_SILENT
+        return _finish(address, UNKNOWN, detail, contact_id)
     if not mx.has_mx:
         detail["reason"] = "domain cannot receive mail"
         return _finish(address, INVALID, detail, contact_id)
@@ -589,8 +594,11 @@ def _supersedable(cached: dict, allow_smtp: bool) -> bool:
     first checked offline - which is what the manual-entry route does - could
     never reach ``valid`` for the whole cache period.  Only a verdict that
     never reached the mail server is superseded, so FR-305's rule that a server
-    is not asked the same question twice still holds.
+    is not asked the same question twice still holds.  A silent DNS is no
+    verdict at all and is always asked again.
     """
+    if (cached.get("detail") or {}).get("reason") == DNS_SILENT:
+        return True
     if not allow_smtp or not limits.smtp_enabled:
         return False
     if cached.get("result") not in (UNKNOWN, RISKY):

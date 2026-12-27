@@ -367,6 +367,11 @@ def test_long_descriptions_lose_no_words_unseen(tmp_path: Path) -> None:
     assert len(split_bullets("\n".join(f"Task {n} done" for n in range(6)))) == 6
     assert _clip("One sentence. Another one", 16) == "One sentence."
     assert _clip("several plain words", 14) == "several plain"
+    # A shortened title ends no sentence (EN, FR, NL, DE, ES).
+    for title in ("Dr.", "Mme.", "Dhr.", "Hr.", "Sra."):
+        named = f"I am {title} Doe and I teach. Then more words follow"
+        assert _clip(named, len(named) - 1) == f"I am {title} Doe and I teach."
+        assert _clip(named, 16).startswith(f"I am {title} Doe")
 
     job = {"title": "Engineer", "company": "Acme", "start": "2020-01", "end": "2021-01"}
     lines = [f"Line {n} " + "about the work done for the client " * 6 for n in range(40)]
@@ -1090,6 +1095,7 @@ def test_a_judge_answer_that_cannot_be_read_is_not_an_all_clear(answer, claims, 
         ("Lowered p95 latency on S3 and EC2 for B2B clients", set()),
         ("Python3.11, p99.9, OAuth2.0, v2.5", set()),
         ("SEK450.000, eur45.000, AED500, x10", {"450000", "45000", "500", "10"}),
+        ("ISK450000, KES120000", {"450000", "120000"}),
         ("RS232, PHP8", set()),
         ("La couverture passe de 23 % à 95 %", {"23", "95"}),
         ("EUR45.000 budget, €30 per dag, 25.000 Entwickler", {"45000", "30", "25000"}),
@@ -1938,6 +1944,8 @@ def test_a_non_breaking_hyphen_prints_as_a_hyphen() -> None:
         ("One whole sentence. " + "Word " * 100, "One whole sentence."),
         ("I build back ends.\n- Built APIs\n- Led a team", "I build back ends."),
         ("- Built APIs\n- Led a team", "- Built APIs"),
+        ("I build back ends.\n\u2014 Built APIs\n\u2014 Led a team", "I build back ends."),
+        ("I build back ends.\n\u00b7 Built APIs\n\u00b7 Led a team", "I build back ends."),
     ],
 )
 def test_the_plain_email_quotes_the_first_paragraph_of_the_summary(

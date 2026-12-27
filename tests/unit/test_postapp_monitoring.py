@@ -749,6 +749,23 @@ def test_new_vacancies_join_the_ranked_list_under_the_campaign_directives() -> N
     # Re-running finds it already there rather than adding it twice.
     assert watchlist.add_to_ranked_list(data["seeker_id"], data["campaign_id"], [fresh]) == []
 
+    # A posting read again unchanged keeps the score it has.
+    judged = {"components": {"dream_fit": {"method": "llm", "detail": {"semantic": 0.9}}}}
+    opp_repo.save_scores(
+        added[0],
+        {"score": 0.123, "scored_at": "2020-01-01", "score_detail": judged, "rationale": "Old."},
+    )
+    watchlist.add_to_ranked_list(data["seeker_id"], data["campaign_id"], [fresh])
+    assert opp_repo.get_opportunity(added[0], data["seeker_id"])["score"] == 0.123
+
+    # An edited posting is scored on its new wording, and is still not new.
+    edited = {**fresh, "title": "Forklift Driver"}
+    assert watchlist.add_to_ranked_list(data["seeker_id"], data["campaign_id"], [edited]) == []
+    rescored = opp_repo.get_opportunity(added[0], data["seeker_id"])
+    assert rescored["title"] == "Forklift Driver"
+    assert rescored["score"] not in (None, 0.123) and rescored["scored_at"] > "2020-01-01"
+    assert rescored["rationale"] != "Old." and "carried_forward" not in str(rescored["score_detail"])
+
 
 # ---------------------------------------------------------------------------
 # FR-403: the digest

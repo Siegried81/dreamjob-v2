@@ -662,6 +662,20 @@ async def test_actiris_a_failed_search_is_not_an_empty_one(db):
     with pytest.raises(SourceUnavailable):
         await adapter.run(PlanItem("board.actiris", {"keywords": ["data", "zzz"]}))
 
+    # Nor does a page built on the searches that did answer: the next pages would shift.
+    egress = OneSearchFails(pages=actiris_egress(actiris_offer("100", "Zzz")).pages)
+    with pytest.raises(SourceUnavailable):
+        await get_adapter("board.actiris", egress).run(
+            PlanItem("board.actiris", {"keywords": ["data", "zzz"]})
+        )
+
+
+async def test_actiris_a_negative_page_size_still_reads_from_the_start(db):
+    load_all()
+    egress = actiris_egress(*(actiris_offer(str(n), "Data") for n in (100, 101, 102)))
+    query = {"keywords": ["data"], "offers_per_page": -1}
+    assert await actiris_references(egress, **query) == ["102"]
+
 
 @pytest.mark.parametrize(
     "body",

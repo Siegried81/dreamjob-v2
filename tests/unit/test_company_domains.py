@@ -519,7 +519,13 @@ def test_an_address_is_not_invalid_because_the_dns_was_silent(
     _dns(monkeypatch, dns.resolver.LifetimeTimeout(), dns.resolver.LifetimeTimeout())
 
     assert validation.validate("an.peeters@astek.example").result == validation.UNKNOWN
-    assert validation.validate("jobs@astek.example").result == validation.RISKY
+    # Not sendable either, shared mailbox or not (the dispatcher takes valid and risky).
+    assert validation.validate("jobs@astek.example").result == validation.UNKNOWN
+
+    # And asked again as soon as the DNS answers, not when the cache expires.
+    _offline(monkeypatch)
+    again = validation.validate("jobs@astek.example", allow_smtp=False)
+    assert (again.result, again.from_cache) == (validation.RISKY, False)
 
 
 @pytest.mark.parametrize(
@@ -649,3 +655,85 @@ def test_the_contact_pass_asks_again_after_a_silent_dns(
     )
 
     assert domain == ("weerwerkgent.be" if found else "")
+
+
+@pytest.mark.parametrize("module", ["ladder", "candidates", "contacts"])
+def test_an_old_silence_is_not_answered_from_the_mx_cache(
+    monkeypatch: pytest.MonkeyPatch, module: str
+) -> None:
+    """An older row can hold a timeout as "no mail" for a week in the MX cache."""
+    four_days_ago = (datetime.now(UTC) - timedelta(days=4)).isoformat(timespec="seconds")
+    domain = "weerwerkgent.be"
+    company_id = _company("Weerwerk Gent BV")
+    validation.repo.save_domain_state(
+        domain, {"has_mx": 0, "mx_hosts": [], "mx_checked_at": four_days_ago}
+    )
+    pipeline.apply_repo.record_domain_probe(
+        domain, "no_mx", company_id=company_id, evidence="LifetimeTimeout/LifetimeTimeout"
+    )
+    execute("UPDATE apply_domain_probe SET last_probed_at = ?", (four_days_ago,))
+    monkeypatch.setattr(
+        validation, "_resolve_mx",
+        lambda d: validation.MXResult(has_mx=True, hosts=[f"mail.{d}"]),
+    )
+    page = _page(f"<h1>Weerwerk Gent</h1>{_PROSE}", title="Weerwerk Gent")
+    egress = _Egress({domain: page})
+
+    if module == "contacts":
+        verdict = asyncio.run(
+            apply_contacts.confirm_domain(domain, "Weerwerk Gent BV", egress=egress)
+        )
+        assert verdict.outcome == "confirmed"
+    elif module == "ladder":
+        company = {"company_id": company_id, "company_name": "Weerwerk Gent BV"}
+        verdict = asyncio.run(
+            pipeline.judge(domain, company, source="x", market="BE", egress=egress)
+        )
+        assert verdict.outcome != "no_mx"
+    else:
+        outcome = pipeline.DomainOutcome(company_id, "Weerwerk Gent BV", 1)
+        live = asyncio.run(
+            pipeline._with_mail_exchanger([(domain, "x", "")], company_id, outcome)
+        )
+        assert [item[0] for item in live] == [domain]
+
+
+@pytest.mark.parametrize(
+    ("days", "reason", "selected"),
+    [
+        (4, "LifetimeTimeout/LifetimeTimeout", True),
+        (1, "LifetimeTimeout/LifetimeTimeout", False),
+        (4, "NXDOMAIN/NXDOMAIN", False),
+    ],
+)
+def test_the_contact_passes_select_a_company_the_dns_did_not_answer_for(
+    days: int, reason: str, selected: bool
+) -> None:
+    from dreamjob.db.repositories import apply as apply_repo
+
+    company_id = _company("Weerwerk Gent BV")
+    _vacancy(company_id)
+    _silent_verdict(company_id, days, reason)
+    apply_repo.record_resolution(company_id, {"status": "unreachable"})
+    execute(
+        "UPDATE apply_contact_resolution SET resolved_at = ?",
+        ((datetime.now(UTC) - timedelta(days=days)).isoformat(timespec="seconds"),),
+    )
+
+    def ids(rows: list[dict[str, Any]]) -> list[str]:
+        return [row["company_id"] for row in rows]
+
+    expected = [company_id] if selected else []
+    assert ids(apply_repo.companies_needing_contact(10)) == expected
+    assert ids(
+        apply_repo.companies_needing_contact(
+            10, include_resolved=True, resolved_before="2000-01-01"
+        )
+    ) == expected
+    assert ids(apply_repo.all_companies_for_contact(10)) == expected
+
+    # A company never looked at goes first, even with fewer vacancies.
+    _vacancy(company_id, title="Second posting")
+    new = _company("Nieuw Bedrijf BV")
+    _vacancy(new)
+    assert ids(apply_repo.companies_needing_contact(10, order="vacancies")) == [new, *expected]
