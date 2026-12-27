@@ -41,6 +41,7 @@ from dreamjob.db.connection import (
     utcnow,
     write_tx,
 )
+from dreamjob.db.repositories.company_domains import CANDIDATE_TABLE, DNS_UNANSWERED
 from dreamjob.db.repositories.pipeline_cards import invalidate_active_seeker_cache
 
 log = logging.getLogger(__name__)
@@ -405,6 +406,31 @@ _VERDICT_PREDATES_THE_DOMAIN = """
      AND COALESCE(co.domain, '') != '')
 """
 
+#: How long an answer that never came stands, for a domain or for a company.
+UNREACHABLE_RETRY_DAYS = 3
+
+#: A stored address whose domain got no DNS answer (``email_validate.DNS_SILENT``).
+#: Not one campaign's private address: the ladder never sees it, so it could
+#: never check it, and the company would come back for good.
+_UNCHECKED_ADDRESS = """
+    COALESCE({alias}.email_validation_detail, '')
+        LIKE '%the DNS did not answer for this domain%'
+    AND ({alias}.shareable = 1 OR {alias}.owning_campaign_id IS NULL)
+"""
+
+#: A company given up on while the DNS was silent for one of its candidate
+#: domains, or holding an address the DNS was silent for, is asked again after
+#: :data:`UNREACHABLE_RETRY_DAYS` (the ``?``).
+_VERDICT_WITHOUT_DNS = f"""
+    (r.resolved_at < ?
+     AND ((r.status = 'unreachable'
+           AND COALESCE(co.domain, '') = ''
+           AND EXISTS (SELECT 1 FROM {CANDIDATE_TABLE} k
+                        WHERE k.company_id = co.id AND {DNS_UNANSWERED}))
+          OR EXISTS (SELECT 1 FROM usable_contact s
+                      WHERE s.company_id = co.id AND {_UNCHECKED_ADDRESS.format(alias="s")})))
+"""
+
 #: How the work list is ordered.  ``recency`` spends the budget where the corpus
 #: is freshest; ``vacancies`` spends it where the corpus is *largest*, which is
 #: what a coverage target measured in vacancies asks for - twenty-seven
@@ -437,11 +463,12 @@ def companies_needing_contact(
     ``job_seeker_id`` promotes the companies that back an opportunity of that
     job seeker, which is what the Apply Browser is about to show.
 
-    A company that already carries a verdict is skipped, with one exception:
-    a verdict of "unreachable" reached before the company had a domain
+    A company that already carries a verdict is skipped, with two exceptions.
+    A verdict of "unreachable" reached before the company had a domain
     (:data:`_VERDICT_PREDATES_THE_DOMAIN`) is not a verdict about the ladder,
     it is a verdict about the missing domain, and it is retried as soon as one
-    arrives.
+    arrives.  One reached while the DNS was silent is retried within days
+    (:data:`_VERDICT_WITHOUT_DNS`).
     """
     seeker_join = (
         "LEFT JOIN opportunity o ON o.company_id = co.id AND o.job_seeker_id = ?"
@@ -453,13 +480,17 @@ def companies_needing_contact(
 
     freshness = ""
     if not include_resolved:
-        freshness = f" AND (r.company_id IS NULL OR {_VERDICT_PREDATES_THE_DOMAIN})"
+        freshness = (
+            f" AND (r.company_id IS NULL OR {_VERDICT_PREDATES_THE_DOMAIN}"
+            f" OR {_VERDICT_WITHOUT_DNS})"
+        )
+        params.append(_stale_before(UNREACHABLE_RETRY_DAYS))
     elif resolved_before:
         freshness = (
             " AND (r.company_id IS NULL OR r.resolved_at < ?"
-            f" OR {_VERDICT_PREDATES_THE_DOMAIN})"
+            f" OR {_VERDICT_PREDATES_THE_DOMAIN} OR {_VERDICT_WITHOUT_DNS})"
         )
-        params.append(resolved_before)
+        params += [resolved_before, _stale_before(UNREACHABLE_RETRY_DAYS)]
 
     sql = f"""
         SELECT co.id                        AS company_id,
@@ -482,7 +513,10 @@ def companies_needing_contact(
           {seeker_join}
          WHERE co.name IS NOT NULL AND co.name != ''{freshness}
          GROUP BY co.id
-         ORDER BY {_ORDERINGS.get(order, _ORDERINGS["recency"])}
+         -- A retry without a domain goes last: name servers that are down for
+         -- good must not fill a limited pass.
+         ORDER BY (r.company_id IS NOT NULL AND COALESCE(co.domain, '') = '') ASC,
+                  {_ORDERINGS.get(order, _ORDERINGS["recency"])}
          LIMIT ?
     """
     params.append(limit)
@@ -539,7 +573,8 @@ def all_companies_for_contact(
 
     Selection is on the *contact*, not on the resolution row: a company with no
     usable contact is always eligible.  A company whose latest verdict is newer
-    than :data:`ALL_COMPANIES_FRESHNESS_DAYS` is skipped, however - re-walking a
+    than :data:`ALL_COMPANIES_FRESHNESS_DAYS` (:data:`UNREACHABLE_RETRY_DAYS` when
+    the DNS was silent) is skipped, however - re-walking a
     company the ladder resolved an hour ago spends the pass' budget on a verdict
     it already has instead of on the companies it has never looked at
     (FR-305) - and the queue orders never-attempted companies first and the
@@ -577,16 +612,17 @@ def all_companies_for_contact(
     # ``_HAS_USABLE_CONTACT`` asks the ``usable_contact`` view - which itself
     # reads ``contact_objection`` - for every row of ``company``; on the live
     # corpus that is 5,960 view evaluations before the sweep can report its
-    # first tick.  The predicate below is exactly ``_HAS_USABLE_CONTACT``'s
-    # (the view already excludes FR-304 ``invalid`` and NFR-302 objections), so
-    # the materialised answer is the same set the per-row ``EXISTS`` produced.
+    # first tick.  The predicate below is ``_HAS_USABLE_CONTACT``'s (the view
+    # already excludes FR-304 ``invalid`` and NFR-302 objections), less the
+    # addresses the DNS has not answered for, which cover nobody yet.
     # The ``DISTINCT`` keeps the ``IN`` a membership test.
-    covered_cte = """
+    covered_cte = f"""
         WITH covered AS MATERIALIZED (
             SELECT DISTINCT u.company_id
               FROM usable_contact u
              WHERE u.email IS NOT NULL AND u.email != ''
                AND u.company_id IS NOT NULL
+               AND NOT ({_UNCHECKED_ADDRESS.format(alias="u")})
         )
     """
     # ``include_covered`` is the refresh: companies with a contact come back and
@@ -600,8 +636,14 @@ def all_companies_for_contact(
     if not include_covered:
         covered = " AND co.id NOT IN (SELECT company_id FROM covered)"
         if not ignore_backoff:
-            freshness = " AND (r.company_id IS NULL OR r.resolved_at < ?)"
-            params.append(_stale_before(ALL_COMPANIES_FRESHNESS_DAYS))
+            freshness = (
+                " AND (r.company_id IS NULL OR r.resolved_at < ?"
+                f" OR {_VERDICT_WITHOUT_DNS})"
+            )
+            params += [
+                _stale_before(ALL_COMPANIES_FRESHNESS_DAYS),
+                _stale_before(UNREACHABLE_RETRY_DAYS),
+            ]
 
     sql = f"""
         {covered_cte}

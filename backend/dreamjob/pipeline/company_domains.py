@@ -507,18 +507,21 @@ async def judge(
         return Judgement(domain, source, "rejected", "not an employer domain")
 
     cached = await asyncio.to_thread(apply_repo.domain_probe, domain)
-    if cached and _fresh(cached) and str(cached.get("outcome") or "") in ("no_mx", "unreachable"):
+    if cached and ladder.probe_is_fresh(cached) and str(cached.get("outcome") or "") in ("no_mx", "unreachable"):
         return Judgement(
             domain, source, str(cached["outcome"]), str(cached.get("evidence") or "")
         )
 
-    mx = await asyncio.to_thread(validation.mx_for, domain)
+    # The MX cache can still hold a silent DNS as "no mail": ask it again.
+    mx = await asyncio.to_thread(
+        validation.mx_for, domain, recheck_negative=ladder.probe_was_silent(cached)
+    )
     if not mx.has_mx:
         await asyncio.to_thread(
-            apply_repo.record_domain_probe, domain, "no_mx",
+            apply_repo.record_domain_probe, domain, mx.refusal,
             company_id=company_id, evidence=mx.error or "no mail exchanger",
         )
-        return Judgement(domain, source, "no_mx", mx.error or "no mail exchanger")
+        return Judgement(domain, source, mx.refusal, mx.error or "no mail exchanger")
 
     try:
         page = await egress.fetch(f"https://{domain}")
@@ -578,28 +581,6 @@ async def _record(
             company_id=company_id, evidence=reason,
         )
     return Judgement(domain, source, outcome, reason)
-
-
-def _fresh(row: dict[str, Any]) -> bool:
-    age = _age_days(row.get("last_probed_at"))
-    window = (
-        ladder.UNREACHABLE_RETRY_DAYS
-        if row.get("outcome") == "unreachable"
-        else ladder.DOMAIN_PROBE_MAX_AGE_DAYS
-    )
-    return age < window
-
-
-def _age_days(timestamp: str | None) -> float:
-    if not timestamp:
-        return 10**6
-    try:
-        moment = datetime.fromisoformat(timestamp)
-    except ValueError:
-        return 10**6
-    if moment.tzinfo is None:
-        moment = moment.replace(tzinfo=UTC)
-    return (datetime.now(UTC) - moment).total_seconds() / 86400
 
 
 # ---------------------------------------------------------------------------
@@ -912,21 +893,24 @@ async def _with_mail_exchanger(
     packet removes four of five requests to other people's servers (CR-402).
     ``mx_for`` falls back to the A record as RFC 5321 allows, so ``no_mx`` here
     means the name does not resolve, not that the company cannot receive mail.
+    A lookup the DNS did not answer is ``unreachable``, and asked again.
     """
 
     async def check(item: tuple[str, str, str]) -> tuple[tuple[str, str, str], str, str]:
         domain, _, _ = item
         cached = await asyncio.to_thread(apply_repo.domain_probe, domain)
-        if cached and _fresh(cached) and cached.get("outcome") in ("no_mx", "unreachable"):
+        if cached and ladder.probe_is_fresh(cached) and cached.get("outcome") in ("no_mx", "unreachable"):
             return item, str(cached["outcome"]), str(cached.get("evidence") or "")
-        mx = await asyncio.to_thread(validation.mx_for, domain)
+        mx = await asyncio.to_thread(
+            validation.mx_for, domain, recheck_negative=ladder.probe_was_silent(cached)
+        )
         if mx.has_mx:
             return item, "has_mx", ""
         await asyncio.to_thread(
-            apply_repo.record_domain_probe, domain, "no_mx",
+            apply_repo.record_domain_probe, domain, mx.refusal,
             company_id=company_id, evidence=mx.error or "no mail exchanger",
         )
-        return item, "no_mx", mx.error or "no mail exchanger"
+        return item, mx.refusal, mx.error or "no mail exchanger"
 
     results = await asyncio.gather(*(check(c) for c in candidates), return_exceptions=True)
     live: list[tuple[str, str, str]] = []
@@ -1130,7 +1114,9 @@ async def resolve_domains(
     ``refresh`` walks companies that already carry a verdict; ``stale_days``
     says how old that verdict has to be first, and ``stale_days=0`` walks them
     however fresh it is - which is what a change to the gate calls for, since
-    the reason to look again is the rule and not the clock.
+    the reason to look again is the rule and not the clock.  A company refused
+    because the DNS did not answer is walked again without ``refresh``, once
+    its verdict is ``UNREACHABLE_RETRY_DAYS`` old.
     """
     report = DomainPassReport(requested=limit)
     work = await asyncio.to_thread(
@@ -1139,6 +1125,7 @@ async def resolve_domains(
         include_resolved=refresh,
         resolved_before=_stale_before(stale_days) if refresh and stale_days > 0 else None,
         company_ids=company_ids,
+        unanswered_before=_stale_before(ladder.UNREACHABLE_RETRY_DAYS),
     )
     if not work:
         report.finished_at = utcnow()

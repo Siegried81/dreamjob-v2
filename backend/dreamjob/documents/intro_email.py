@@ -31,6 +31,7 @@ from typing import Any
 
 from dreamjob.documents import internship
 from dreamjob.documents._llm import complete_json
+from dreamjob.documents.cv_generator import _clip
 from dreamjob.documents.pdf_builder import normalise_language
 from dreamjob.documents.templates import CvDocument
 from dreamjob.llm.client import BudgetExhausted, LLMClient, LLMError
@@ -376,7 +377,19 @@ def _fallback_body(
     if standing:
         paragraphs.append(standing_line[lang])
     if cv.summary:
-        paragraphs.append(cv.summary.split("\n")[0][:400])
+        # A summary read from a PDF keeps the line breaks of the page, so only a
+        # blank line ends its first paragraph, or a bullet, which is no sentence.
+        # A dash needs a space or a capital after it: "-based" and "-5 %" are wraps.
+        # So is a number that ends a sentence, unless it is a "1." with a "2." after,
+        # and "1. März 2020" is a date, which only German writes that way.
+        first = re.split(
+            r"\n\s*\n|\n\s*(?:[•▪·]|1[.)]\s(?!(?:Januar|Jänner|Februar|März"
+            r"|April|Mai|Juni|Juli|August|September|Oktober|November|Dezember)\s\d{4}\b)"
+            r"(?=(?s:.*)\n\s*2[.)]\s)|[-*–—](?:\s|(?=[A-ZÀ-ÖØ-Þ])))",
+            cv.summary.strip(),
+        )[0]
+        first = re.sub(r"(?<=\w)\s*\n\s*(?=-[^\W\d_])", "", first)
+        paragraphs.append(_clip(" ".join(first.split()), 400))
     elif skills:
         paragraphs.append(value_line[lang])
     paragraphs.append(ask_line[lang])

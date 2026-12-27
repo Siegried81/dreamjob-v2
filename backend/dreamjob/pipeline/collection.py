@@ -1796,6 +1796,7 @@ async def _write_records(unit: _Unit, records: list[Any], books: _Bookkeeping) -
             books.progress_made()
         return written
     written: list[Any] = []
+    unit.writer.note_shared_addresses(records)
     for start in range(0, len(records), WRITE_BATCH):
         await books.barrier()
         written.extend(unit.writer.write_many(records[start : start + WRITE_BATCH]))

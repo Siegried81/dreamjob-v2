@@ -716,10 +716,13 @@ def test_a_finding_is_announced_once() -> None:
     assert repo.unread_count(data["seeker_id"]) == 1
 
 
-def test_new_vacancies_join_the_ranked_list_under_the_campaign_directives() -> None:
+def test_new_vacancies_join_the_ranked_list_under_the_campaign_directives(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from dreamjob.db.connection import insert_row, to_json, utcnow
     from dreamjob.db.repositories import opportunities as opp_repo
     from dreamjob.monitoring import watchlist
+    from dreamjob.pipeline import scoring
 
     data = seed()
     fresh_id = insert_row(
@@ -748,6 +751,175 @@ def test_new_vacancies_join_the_ranked_list_under_the_campaign_directives() -> N
 
     # Re-running finds it already there rather than adding it twice.
     assert watchlist.add_to_ranked_list(data["seeker_id"], data["campaign_id"], [fresh]) == []
+
+    # A posting read again unchanged keeps the score it has.
+    judged = {"components": {"dream_fit": {"method": "llm", "detail": {"semantic": 0.9}}}}
+    opp_repo.save_scores(
+        added[0],
+        {"score": 0.123, "scored_at": "2020-01-01", "score_detail": judged, "rationale": "Old."},
+    )
+    watchlist.add_to_ranked_list(data["seeker_id"], data["campaign_id"], [fresh])
+    assert opp_repo.get_opportunity(added[0], data["seeker_id"])["score"] == 0.123
+
+    # A new salary or date changes the score, not what the model said of the text.
+    for facts in ({"salary_min": 60000, "salary_max": 70000}, {"posted_at": "2020-01-01"}):
+        opp_repo.save_scores(
+            added[0], {"score": 0.123, "score_detail": judged, "rationale": "Old."}
+        )
+        fresh = {**fresh, **facts}
+        watchlist.add_to_ranked_list(data["seeker_id"], data["campaign_id"], [fresh])
+        restated = opp_repo.get_opportunity(added[0], data["seeker_id"])
+        assert restated["score"] not in (None, 0.123), facts
+        assert "carried_forward" in str(restated["score_detail"])
+    assert restated["comp_min"] == 60000
+
+    # An edited posting is scored on its new wording, and is still not new.
+    edited = {**fresh, "title": "Forklift Driver"}
+    assert watchlist.add_to_ranked_list(data["seeker_id"], data["campaign_id"], [edited]) == []
+    rescored = opp_repo.get_opportunity(added[0], data["seeker_id"])
+    assert rescored["title"] == "Forklift Driver"
+    assert rescored["score"] not in (None, 0.123) and rescored["scored_at"] > "2020-01-01"
+    assert rescored["rationale"] != "Old." and "carried_forward" not in str(rescored["score_detail"])
+
+    # The old score goes in the same write as the old wording.
+    monkeypatch.setattr(scoring, "score_unscored", lambda *_a, **_k: 0)
+    watchlist.add_to_ranked_list(
+        data["seeker_id"], data["campaign_id"], [{**edited, "title": "Cook"}]
+    )
+    cleared = opp_repo.get_opportunity(added[0], data["seeker_id"])
+    assert cleared["title"] == "Cook"
+    assert all(not cleared[field] for field in opp_repo.SCORE_FIELDS)
+
+
+def test_a_score_of_the_old_wording_is_not_stored_on_the_new_one(monkeypatch) -> None:
+    from dreamjob.db.repositories import opportunities as opp_repo
+    from dreamjob.pipeline import scoring
+
+    data = seed()
+    row_id = opp_repo.create_opportunity(
+        data["seeker_id"], data["campaign_id"], {"kind": "vacancy", "title": "Old title"}
+    )
+    read = opp_repo.get_opportunity(row_id, data["seeker_id"])
+    monkeypatch.setattr(scoring, "score_opportunity", lambda *_a, **_k: {"score": 0.123})
+    report = scoring.ScoringReport(campaign_id=data["campaign_id"])
+
+    opp_repo.update_opportunity(row_id, {"title": "New title"})
+    assert scoring._score_one(read, None, None, data["seeker_id"], report) is None
+    assert opp_repo.get_opportunity(row_id, data["seeker_id"])["score"] is None
+
+    read = opp_repo.get_opportunity(row_id, data["seeker_id"])
+    assert scoring._score_one(read, None, None, data["seeker_id"], report) == {"score": 0.123}
+    assert opp_repo.get_opportunity(row_id, data["seeker_id"])["score"] == 0.123
+
+    # A salary stated meanwhile is an edit too.
+    opp_repo.update_opportunity(row_id, {"comp_is_stated": 1, "comp_min": 40000, "score": None})
+    scoring._score_one(read, None, None, data["seeker_id"], report)
+    assert opp_repo.get_opportunity(row_id, data["seeker_id"])["score"] is None
+
+    # Pricing fills the missing end of a stated salary meanwhile: not an edit.
+    opp_repo.update_opportunity(row_id, {"comp_is_stated": 1, "comp_min": 70000, "score": None})
+    read = opp_repo.get_opportunity(row_id, data["seeker_id"])
+    opp_repo.save_compensation(row_id, {"comp_max": 70000})
+    scoring._score_one(read, None, None, data["seeker_id"], report)
+    assert opp_repo.get_opportunity(row_id, data["seeker_id"])["score"] == 0.123
+
+
+def test_a_rescore_that_stored_nothing_does_not_answer_ok(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from dreamjob.api.routers import opportunities as router
+    from dreamjob.db.repositories import opportunities as opp_repo
+    from fastapi import HTTPException
+
+    data = seed()
+    row_id = opp_repo.create_opportunity(
+        data["seeker_id"], data["campaign_id"], {"kind": "vacancy", "title": "Old title"}
+    )
+
+    def edited_meanwhile(*_a, **_k) -> dict:
+        opp_repo.update_opportunity(row_id, {"title": "New title"})
+        return {"score": 0.123}
+
+    monkeypatch.setattr(router.comp_mod, "enrich_opportunity", lambda *_a, **_k: None)
+    monkeypatch.setattr(router.scoring, "score_opportunity", edited_meanwhile)
+    seeker = SimpleNamespace(id=data["seeker_id"], locale="en")
+    with pytest.raises(HTTPException) as refused:
+        router.rescore_one(seeker, row_id, use_llm=False)
+    assert refused.value.status_code == 409
+    assert opp_repo.get_opportunity(row_id, data["seeker_id"])["score"] is None
+
+
+def test_a_new_posting_is_priced_before_it_is_scored() -> None:
+    from dreamjob.db.connection import insert_row, utcnow
+    from dreamjob.db.repositories import opportunities as opp_repo
+    from dreamjob.monitoring import watchlist
+
+    data = seed()
+    vacancy_id = insert_row(
+        "vacancy",
+        {
+            "company_id": data["company_id"],
+            "title": "Junior Analytics Engineer",
+            "country": "BE",
+            "collected_at": utcnow(),
+        },
+    )
+    [row_id] = watchlist.add_to_ranked_list(
+        data["seeker_id"], data["campaign_id"], [opp_repo.get_vacancy(vacancy_id)]
+    )
+    row = opp_repo.get_opportunity(row_id, data["seeker_id"])
+    assert row["comp_max"] and row["score"] is not None
+
+
+def test_reading_a_posting_again_keeps_its_estimated_salary() -> None:
+    from dreamjob.db.connection import insert_row, utcnow
+    from dreamjob.db.repositories import opportunities as opp_repo
+    from dreamjob.monitoring import watchlist
+
+    data = seed()
+    vacancy = opp_repo.get_vacancy(
+        insert_row(
+            "vacancy",
+            {
+                "company_id": data["company_id"],
+                "title": "Analytics Engineer",
+                "country": "BE",
+                "collected_at": utcnow(),
+            },
+        )
+    )
+    [row_id] = watchlist.add_to_ranked_list(data["seeker_id"], data["campaign_id"], [vacancy])
+    opp_repo.save_compensation(row_id, {"comp_min": 50000, "comp_max": 60000, "comp_currency": "EUR"})
+
+    watchlist.add_to_ranked_list(data["seeker_id"], data["campaign_id"], [vacancy])
+
+    row = opp_repo.get_opportunity(row_id, data["seeker_id"])
+    assert (row["comp_min"], row["comp_max"], row["comp_currency"]) == (50000, 60000, "EUR")
+
+    # Another role is priced again: the old estimate was for the old one.
+    vacancy = {**vacancy, "title": "Junior Analytics Engineer"}
+    watchlist.add_to_ranked_list(data["seeker_id"], data["campaign_id"], [vacancy])
+    row = opp_repo.get_opportunity(row_id, data["seeker_id"])
+    assert row["seniority"] == "junior" and not row["comp_is_stated"]
+    assert row["comp_max"] not in (None, 60000)
+
+    # A stated bound replaces the whole estimate, not half of it.
+    stated = {**vacancy, "salary_min": 70000}
+    watchlist.add_to_ranked_list(data["seeker_id"], data["campaign_id"], [stated])
+    row = opp_repo.get_opportunity(row_id, data["seeker_id"])
+    assert (row["comp_min"], row["comp_max"], row["comp_is_stated"]) == (70000, 70000, 1)
+
+    # Pricing filled in the other bound: the posting did not change, so both stay.
+    # The same for bounds a posting states the wrong way round.
+    for posting, bounds in (
+        (stated, (70000, 70000)),
+        ({**vacancy, "salary_min": 80000, "salary_max": 60000}, (60000, 80000)),
+    ):
+        watchlist.add_to_ranked_list(data["seeker_id"], data["campaign_id"], [posting])
+        opp_repo.save_scores(row_id, {"score": 0.123})
+        watchlist.add_to_ranked_list(data["seeker_id"], data["campaign_id"], [posting])
+        row = opp_repo.get_opportunity(row_id, data["seeker_id"])
+        assert (row["comp_min"], row["comp_max"], row["score"]) == (*bounds, 0.123)
 
 
 # ---------------------------------------------------------------------------
@@ -993,7 +1165,11 @@ def test_a_raising_task_does_not_stop_the_scheduler_loop() -> None:
         )
         loop.start()
         try:
-            await asyncio.sleep(0.3)
+            # Up to 10 s, for a machine too busy to tick twice in a fixed wait.
+            for _ in range(200):
+                if loop.runs >= 2:
+                    break
+                await asyncio.sleep(0.05)
             assert loop.running, "the scheduler loop died with its task"
             assert loop.runs >= 2, "the scheduler stopped ticking after the failure"
         finally:

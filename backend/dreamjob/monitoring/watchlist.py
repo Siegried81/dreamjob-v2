@@ -32,6 +32,7 @@ reaches the ranked list as a ``timing_flag`` without a separate job.
 from __future__ import annotations
 
 import logging
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -340,13 +341,41 @@ def _needs_filing_refresh(company_id: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
+def _outdated_scores(record: dict, existing: dict) -> Collection[str]:
+    """The score columns an edited posting makes wrong.
+
+    New wording drops everything, the model's opinion included.  A new salary or
+    date only drops the total: the opinion was about the text, and is reused.
+    Only the salary fields the posting states are compared: the compensation
+    pass fills in the others.
+    """
+
+    def changed(*fields: str) -> bool:
+        return any((record.get(f) or None) != (existing.get(f) or None) for f in fields)
+
+    if changed("title", "description", "location"):
+        return opp_repo.SCORE_FIELDS
+    salary = [f for f in ("comp_min", "comp_max", "comp_currency") if record.get(f)]
+    if changed("posted_at", "comp_is_stated", *salary):
+        return ("score",)
+    return ()
+
+
 def add_to_ranked_list(
-    job_seeker_id: str, campaign_id: str, vacancies: list[dict]
+    job_seeker_id: str,
+    campaign_id: str,
+    vacancies: list[dict],
+    *,
+    refresh_only: Collection[str] = (),
 ) -> list[str]:
     """Synthesise new vacancies into opportunities for one campaign (FR-261, FR-401).
 
     The campaign's directives still apply: a watch is a reason to look, not a
     reason to accept a role the seeker excluded.
+
+    ``refresh_only`` names the vacancies that were already known: an edit of one
+    reaches the campaigns that hold it, and it is added to no other, so a role
+    the seeker deleted doesn't come back.
     """
     campaign = campaign_repo.get_campaign(campaign_id, job_seeker_id)
     if campaign is None:
@@ -358,7 +387,11 @@ def add_to_ranked_list(
     directive_set = dir_mod.coerce_directive_set(directive_row) if directive_row else None
 
     added: list[str] = []
+    to_score: list[str] = []
     for vacancy in vacancies:
+        existing = opp_repo.find_by_vacancy(campaign_id, vacancy["id"])
+        if existing is None and vacancy["id"] in refresh_only:
+            continue
         company = opp_repo.get_company(vacancy["company_id"]) if vacancy.get("company_id") else None
         record = opp_pipeline.normalise_vacancy(vacancy, company)
         reason = opp_pipeline.rejection_reason(record, company, directive_set)
@@ -367,25 +400,41 @@ def add_to_ranked_list(
             continue
         if vacancy.get("company_id"):
             record["timing_flag"] = signals_mod.timing_flag_for(vacancy["company_id"])
-        existing = opp_repo.find_by_vacancy(campaign_id, vacancy["id"])
+        outdated = _outdated_scores(record, existing) if existing else ()
+        scored = existing is not None and existing.get("score") is not None
+        if vacancy["id"] in refresh_only and scored and not outdated:
+            continue
         opportunity_id, created = opp_repo.upsert_synthesised(
-            job_seeker_id, campaign_id, record, existing
+            job_seeker_id, campaign_id, record, existing, clear=outdated
         )
         if created:
             added.append(opportunity_id)
+        elif scored and not outdated:
+            continue
+        to_score.append(opportunity_id)
 
     # A watched company's new vacancy is added to the ranked list, and "ranked"
     # has to mean scored: an unscored row sorts to the bottom of the list and
     # reads as broken (FR-401, FR-281).  Scoring the rows it just added keeps
     # the promise that a new opportunity is scored when it appears, without
     # recomputing the campaign's whole backlog from a watch check.
-    if added:
+    if to_score:
         try:
+            from dreamjob.pipeline import compensation as comp_mod  # noqa: PLC0415
             from dreamjob.pipeline import scoring as scoring_mod  # noqa: PLC0415
 
-            scoring_mod.score_unscored(job_seeker_id, campaign_id, only_ids=added)
+            # The estimate depends on the role, its level and its country, and the
+            # score reads it (FR-264): a new or edited posting is priced first.
+            for opportunity_id in to_score:
+                row = opp_repo.get_opportunity(opportunity_id, job_seeker_id)
+                if row:
+                    try:
+                        comp_mod.enrich_opportunity(row)
+                    except Exception:  # noqa: BLE001 - it is still scored, on its old price
+                        log.exception("Could not price opportunity %s", opportunity_id)
+            scoring_mod.score_unscored(job_seeker_id, campaign_id, only_ids=to_score)
         except Exception:  # noqa: BLE001 - a scoring failure must not fail the watch
-            log.exception("Could not score %d newly-added watched vacancy(ies)", len(added))
+            log.exception("Could not score %d watched vacancy(ies)", len(to_score))
     return added
 
 

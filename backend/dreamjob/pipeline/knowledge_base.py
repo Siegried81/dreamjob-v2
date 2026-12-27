@@ -214,8 +214,8 @@ _EMPTY = (None, "", [], {})
 VACANCY_COMPANY_CONFIDENCE = 0.5
 
 
-#: ``WriteOutcome.matched_on`` of an alert that repeats a posting already past
-#: the freshness cutoff.
+#: ``WriteOutcome.matched_on`` of a posting recognised by its address: it is past
+#: the freshness cutoff, or its title or place was edited.
 MATCHED_ON_URL = "source_url"
 
 
@@ -244,6 +244,10 @@ class KnowledgeBaseWriter:
         # Records that never reached a table.  A silent drop is a failure, and
         # a failure has to be visible to the plan item that produced it.
         self.failures: list[WriteFailure] = []
+        #: Addresses this writer already stored a vacancy under, and those that
+        #: several records of one page carry.
+        self._vacancy_urls: set[str] = set()
+        self._shared_urls: set[str] = set()
 
     # -- public API ---------------------------------------------------------
     def write(self, record: Any) -> WriteOutcome | None:
@@ -298,7 +302,23 @@ class KnowledgeBaseWriter:
         log.warning("Knowledge-base write dropped a record - %s", failure.describe())
 
     def write_many(self, records: list[Any]) -> list[WriteOutcome]:
+        self.note_shared_addresses(records)
         return [o for o in (self.write(r) for r in records) if o is not None]
+
+    def note_shared_addresses(self, records: list[Any]) -> None:
+        """Remember the addresses several of ``records`` carry.
+
+        Known before the first write, so that a new job listed ahead of a stored
+        one under the same address does not take over its row.  A caller that
+        writes a page in groups passes the whole page first.
+        """
+        seen: set[str] = set()
+        for record in records:
+            entity_type, data, _, _ = _unpack(record)
+            url = data.get("source_url") if isinstance(data, dict) else None
+            if entity_type != "vacancy" or not url:
+                continue
+            (self._shared_urls if url in seen else seen).add(url)
 
     @property
     def total_written(self) -> int:
@@ -460,21 +480,11 @@ class KnowledgeBaseWriter:
             )
             existing, score = dedup.best_vacancy_match(data, candidates)
             matched_on = f"fuzzy:{score:.2f}" if existing else None
-            if (existing is None and data.get("source_url")
-                    and str(data.get("source_adapter") or "").startswith("alert.")):
-                # An alert repeats a posting weeks later under the new e-mail's
-                # date, past the freshness cutoff above. Alerts only: an ATS can
-                # list different jobs under one URL.
-                candidates = repo.vacancy_candidates(
-                    data.get("company_id"), data.get("company_name_raw"), None,
-                    source_url=data["source_url"],
-                )
-                # Equal fields first: two unknown places score too low to match.
-                place = _title_and_place(data)
-                existing = next((r for r in candidates if _title_and_place(r) == place), None)
-                if existing is None:
-                    existing, _ = dedup.best_vacancy_match(data, candidates)
+            if existing is None:
+                existing = self._vacancy_at_same_address(data)
                 matched_on = MATCHED_ON_URL if existing else None
+        if data.get("source_url"):
+            self._vacancy_urls.add(data["source_url"])
 
         now = utcnow()
         if existing:
@@ -493,6 +503,40 @@ class KnowledgeBaseWriter:
                 raise
             return self._merge_vacancy(existing, data, confidence, "dedup_key", now)
 
+    def _vacancy_at_same_address(self, data: dict) -> dict | None:
+        """The stored row of the same employer and posting address, at any age.
+
+        A posting comes back past the freshness cutoff, or with an edited title
+        or place, and the comparisons above miss it.  An alert's address carries
+        the posting's id, so it settles the match alone.  A board could list
+        several jobs under one address: there it does so only when one row is
+        stored under it and this collection holds no other job there.  A page
+        read by ``board.generic`` is left out: its address can be a whole list.
+        """
+        source = str(data.get("source_adapter") or "")
+        url = data.get("source_url")
+        if source == "board.generic" or not url or not source.startswith(
+            ("alert.", "ats.", "board.")
+        ):
+            return None
+        rows = [
+            row for row in repo.vacancy_candidates(
+                data.get("company_id"), data.get("company_name_raw"), None, source_url=url
+            )
+            if row.get("source_adapter") == source
+        ]
+        # Equal fields first: two unknown places score too low to match.
+        place = _title_and_place(data)
+        same = next((row for row in rows if _title_and_place(row) == place), None)
+        if same is None:
+            same, _ = dedup.best_vacancy_match(data, rows)
+        if same is None and rows and (
+            source.startswith("alert.")
+            or (len(rows) == 1 and url not in self._vacancy_urls | self._shared_urls)
+        ):
+            same = rows[0]
+        return same
+
     def _merge_vacancy(
         self,
         existing: dict,
@@ -508,11 +552,33 @@ class KnowledgeBaseWriter:
         update, and the row keeps its own key rather than losing the merge.
         """
         merged = _merge(existing, data)
+        low, high = ({**existing, **merged}.get(k) for k in ("salary_min", "salary_max"))
+        one_bound = bool(data.get("salary_min")) != bool(data.get("salary_max"))
+        if low and high and low > high and one_bound:
+            # The new bound passed the old one, which the posting no longer states.
+            merged["salary_max" if data.get("salary_min") else "salary_min"] = None
         # FR-184: a merge enriches the posting we already hold, it does
         # not re-label it.  A different title is a different opening, so the
         # surviving row keeps the title it was created with - overwriting it
-        # is what turns a bad match into an invisible one.
-        merged.pop("title", None)
+        # is what turns a bad match into an invisible one.  Matched by address,
+        # it is the same posting edited, and the current wording is the true one.
+        if matched_on != MATCHED_ON_URL:
+            merged.pop("title", None)
+        elif (
+            str(data.get("source_adapter") or "").startswith("alert.")
+            and str(data.get("posted_at") or "") < str(existing.get("posted_at") or "")
+        ):
+            # Mail is read newest first: an older alert only fills what is missing.
+            moved = dedup.locations_conflict(existing.get("location"), data.get("location"))
+            merged = {
+                key: value for key, value in merged.items()
+                if existing.get(key) in _EMPTY
+                and not (moved and key in ("country", "latitude", "longitude"))
+            }
+        elif dedup.locations_conflict(existing.get("location"), data.get("location")):
+            # The posting moved: the old place's country and coordinates go with it.
+            for key in ("country", "latitude", "longitude"):
+                merged[key] = data.get(key)
         merged["collected_at"] = now
         merged["confidence"] = max(
             float(existing.get("confidence") or 0), float(confidence or 0)

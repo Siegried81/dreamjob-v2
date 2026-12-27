@@ -69,7 +69,7 @@ PROMPT_PATH = Path(__file__).resolve().parent.parent / "llm" / "prompts" / "camp
 # Per-source ceilings applied before the user ever sees the plan (FR-186).
 #
 # A "page" means one whole board for ATS adapters (pagination=False in the
-# catalogue), 50 rows for board.eures, 50 offers for board.actiris and
+# catalogue), 50 rows for board.eures, 25 offers for board.actiris and
 # 250 rows for board.arbeitnow. max_pages_per_source applies per plan item;
 # ATS items are one page each, so it bounds only the paginated boards.
 #
@@ -997,7 +997,7 @@ def _clamp_int(value: Any, low: int, high: int) -> int:
 def is_deterministic(adapter_key: str) -> bool:
     """Does this source parse without an LLM? (FR-163, section 6.9)
 
-    ATS boards, EURES, Actiris and Arbeitnow answer JSON, XML or sitemaps that
+    ATS boards, EURES, Actiris and Arbeitnow answer JSON, XML or fixed-layout HTML that
     the adapters read field by field with ``llm_fallback = False``.  Running an
     extraction model over them would spend 25 M tokens to reproduce what the
     parser already has, so nothing plans, budgets or bills for one.

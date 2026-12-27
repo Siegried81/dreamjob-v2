@@ -165,6 +165,59 @@ def test_a_skill_is_matched_under_its_other_names(skill: str, body: str, kept: b
     assert (role_relevance(d, "Administrator", None, body) is None) is kept
 
 
+@pytest.mark.parametrize(
+    ("wanted", "title", "kept"),
+    [
+        ("Data Scientist", "Datamanager", True),
+        ("Data Scientist", "Team Lead Datawarehouse & BI", True),
+        ("Data Scientist", "Datawetenschapper", True),
+        ("Data Scientist", "Analyste de données", True),
+        ("Data Scientist", "Analista de datos", True),
+        ("Data Scientist", "Datenanalyst (m/w/d)", True),
+        ("Datamanager", "Data Manager", True),
+        ("Software Engineer", "Softwareentwickler", True),
+        ("Data Scientist", "Data Center Technician", False),
+        ("Data Scientist", "Technicien centre de données", False),
+        ("Data Scientist", "Técnico centro de datos", False),
+        ("Data Scientist", "Techniker Rechenzentrum", False),
+        ("Data Scientist", "Datacentertechnicus", False),
+        ("Data Scientist", "Data Entry Clerk", False),
+        ("Data Scientist", "Agent de saisie de données", False),
+        ("Data Scientist", "Database Administrator", False),
+        ("Data Scientist", "Administrateur de bases de données", False),
+        ("Data Scientist", "Datenbankadministrator", False),
+        ("Entwickler", "Datenbankentwickler", True),
+        ("Database Engineer", "Datenbankengineer", True),
+        ("Data Engineer", "Datenplattform", True),
+        ("Data Center Manager", "Data Center Technician", True),
+        ("Data Scientist", "Lead, Data Centre of Excellence", True),
+        ("Account Manager", "Accountant", False),
+        ("Product Owner", "Productiemedewerker", False),
+    ],
+)
+def test_the_subject_of_a_title_is_read_in_five_languages(wanted: str, title: str, kept: bool):
+    d = _directives(titles=[wanted], families=[], must=[])
+    assert (role_relevance(d, title, None) is None) is kept
+
+
+def test_a_skill_is_found_as_the_title_spells_it():
+    d = _directives(titles=[], families=[], must=["Datawarehouse", "bases de données"])
+    assert role_relevance(d, "Datawarehouse Medewerker", None) is None
+    assert role_relevance(d, "Administrateur de bases de données", None) is None
+
+
+def test_a_target_is_found_as_the_description_spells_it():
+    d = _directives(titles=["Administrateur de bases de données"], families=[], must=[])
+    body = "Vous êtes administrateur de nos bases de données."
+    assert role_relevance(d, "Technicien IT", None, body) is None
+
+
+def test_asking_for_data_entry_does_not_ask_for_data_centres():
+    d = _directives(titles=["Data Scientist"], families=[], must=["data entry"])
+    assert role_relevance(d, "Data Entry Clerk", None) is None
+    assert role_relevance(d, "Data Center Technician", None) == "role_out_of_scope"
+
+
 @pytest.mark.parametrize("subject", ["Machine Learning", "Artificial Intelligence"])
 def test_a_subject_of_two_words_in_the_body_is_enough(subject: str):
     """Its alias is one keyword, and one keyword in a body is an incidental word."""
@@ -422,7 +475,7 @@ def test_a_body_does_not_lend_the_job_someone_elses_level(
 @pytest.mark.parametrize(
     ("location", "expected"),
     [("Bordeaux", "FR"), ("Schaerbeek", "BE"), ("Malines", "BE"), ("Europe", "BE"),
-     ("EU", "BE"), ("UK", "GB"), (None, "BE")],
+     ("EU", "BE"), ("UK", "GB"), (None, "BE"), ("Hoboken", "BE")],
 )
 def test_the_adverts_town_outranks_the_employers_country(
     monkeypatch, location: str | None, expected: str
@@ -462,7 +515,12 @@ def test_a_french_compound_town_is_not_the_belgian_one_it_starts_with(
      ("Berlin, Amsterdam", "FR"), ("Gent, Antwerpen", "BE"), ("Paris, Belgium", "BE"),
      ("Belfast, Northern Ireland, United Kingdom", "GB"), ("Belfast, Northern Ireland", "GB"),
      ("Dublin, Ireland", "IE"), ("Atlanta, Georgia, US", "US"), ("join us", "FR"),
-     ("Remote (US/EU)", "FR"), ("Remote (US or anywhere)", "FR")],
+     ("Remote (US/EU)", "FR"), ("Remote (US or anywhere)", "FR"),
+     ("Germany, Brazil", "FR"), ("Duitsland, Brazilië", "FR"), ("Deutschland, Japan", "FR"),
+     ("Allemagne, Brésil", "FR"), ("Alemania, México", "FR"), ("Remote (India/Japan)", "FR"),
+     ("Berlin, Hamburg, Spanien", "FR"), ("Albuquerque, New Mexico, USA", "US"),
+     ("Paris, Texas, United States", "US"), ("Saint-Gilles", "FR"),
+     ("1060 Saint-Gilles", "BE"), ("Saint-Gilles, Bruxelles", "BE")],
 )
 def test_a_hiring_area_of_several_countries_is_not_one_of_them(
     location: str | None, expected: str
@@ -472,6 +530,55 @@ def test_a_hiring_area_of_several_countries_is_not_one_of_them(
 
     assert normalise_vacancy({"title": "x", "location": location}, {"country": "FR"})[
         "country"] == expected
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ("<p><strong>Standorte:</strong> Frankfurt | Berlin (Hybrid) | "
+         "<strong>Practice Area:</strong> Finance</p>", "DE"),
+        ("Location: London (hybrid)", "GB"),
+        ("Lieu : Lyon", "FR"),
+        ("<h3>Location:</h3><p>Berlin</p>", "DE"),
+        ("Standplaats: Utrecht", "NL"),
+        ("Ubicación: Madrid, España", "ES"),
+        ("Location: Germany or Brazil", "BE"),
+        ("Location: Remote", "BE"),
+        ("Our location in Berlin: a great office", "BE"),
+        ("We serve clients in Germany.", "BE"),
+        # The label starts within the part that is read, the place ends after it.
+        ("x" * 1483 + "\nLocation: Paris, Texas, United States", "US"),
+        ("x" * 1600 + "\nLocation: Berlin", "BE"),
+        # Markup counts towards that part, though it is gone from the text.
+        ("<b></b>" * 300 + "<p>We build.</p><p>Location: Berlin</p>", "BE"),
+    ],
+)
+def test_an_advert_without_a_place_is_read_before_the_employer_decides(
+    body: str, expected: str
+) -> None:
+    from dreamjob.pipeline.opportunities import normalise_vacancy
+
+    record = normalise_vacancy({"title": "x", "description": body}, {"country": "BE"})
+    assert record["country"] == expected
+    stated = normalise_vacancy(
+        {"title": "x", "description": body, "location": "Gent"}, {"country": "FR"}
+    )
+    assert stated["country"] == "BE", "the source's own location field comes first"
+
+
+def test_a_list_of_towns_is_not_the_one_foreign_country_in_it() -> None:
+    from dreamjob.adapters.vacancy_source import country_from_location
+
+    assert country_from_location("Berlin, Hamburg, München, Spanien") == "DE"
+    assert country_from_location("Dublin, Ohio, United States") == "US"
+    american = "Berlin, Connecticut; Hamburg, New York; United States"
+    assert country_from_location(american) == "US"
+    assert country_from_location("Dublin, OH") == "US"
+    # New York is a town of the list here, not the state Paris is in.
+    assert country_from_location("Paris, New York, London") == "FR"
+    assert country_from_location("Berlin, DE") == "DE"
+    assert country_from_location("Amsterdam, NH") == "NL"
+    assert country_from_location("London, Virginia Water") == "GB"
 
 
 @pytest.mark.parametrize(

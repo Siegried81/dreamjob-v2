@@ -1,30 +1,29 @@
 """Actiris adapter - the Brussels public employment service (FR-181, FR-183, FR-261).
 
 Actiris is the public employment service of the Brussels-Capital Region and is
-the best source of Brussels SME employers the product has: 22,950 offers were
-listed on 2026-09-09 and 25 of 25 sampled offers named a *distinct* employer,
-where a commercial aggregator repeats the same staffing agencies
-(docs/Data_Gathering_Plan.md 2.3).
+the best source of Brussels SME employers the product has: 25 of 25 sampled
+offers named a *distinct* employer, where a commercial aggregator repeats the
+same staffing agencies (docs/Data_Gathering_Plan.md 2.3).
 
-Route (no key, no search API - the site publishes its own index):
+Route (no key; the search the site's own offer page calls):
 
-    GET https://www.actiris.brussels/sitemapoffers-{nl|fr}.xml
-    -> <urlset><url><loc>.../?reference=5948551</loc>
-                    <lastmod>2026-09-09</lastmod></url>...
+    POST https://www.actiris.brussels/api/Offer/GetAllOffers
+         {"offreFilter": {"texte": ..., "keywordSearchType": "Titre",
+                          "dateDerniereModification": ...},
+          "pageOption": {"page": 1, "pageSize": 500, "from": 0}}
+    -> {"total": n, "offers": [{"reference", "titreFr", "titreNl", ...}]}
 
-    GET https://www.actiris.brussels/nl/burgers/jobadvertentie/?reference=...
     GET https://www.actiris.brussels/fr/citoyens/detail-offre-d-emploi/?reference=...
-    -> a server-rendered advert page
+    -> a server-rendered advert page, in the advert's own language
 
-``robots.txt`` lists the six sitemaps and disallows ``/media/`` only, so both
-routes are permitted (FR-182).
+The site publishes no ``robots.txt`` (404).  Its legal notice allows its
+information to be used if the source is cited, and its offers only for offering
+and looking for a job: every stored row links back to its Actiris page.
 
-Selection, not crawling.  The sitemap is the whole index, so the adapter never
-walks links: it filters ``lastmod`` to the last ``max_age_days`` (60 by
-default), orders newest first, and takes one 50-offer slice per plan item -
-which is what makes a plan item a fixed, resumable unit of work and keeps the
-1-request-per-offer cost visible in the plan (a 4-hour campaign at 0.5 req/s
-can afford roughly 7,200 offers, plan N8).
+The search answers newest first and matches *any* word of a keyword ("project
+manager" returns every manager), so the adapter keeps the titles that hold all
+of them before it pays one request per advert.  A page of the plan item is then
+one fixed slice of those offers, which is what makes it resumable.
 
 Extraction is deterministic and language-independent wherever the page allows
 it: the working time, place and occupation family are read off the ``icon-*``
@@ -37,9 +36,11 @@ here needs a model, so collection costs 0 tokens (plan 6.9).
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 from datetime import UTC, datetime, timedelta
+from html import unescape
 from typing import Any
 from urllib.parse import urljoin
 
@@ -65,11 +66,11 @@ from dreamjob.adapters.vacancy_source import (
     normalise_work_arrangement,
     parse_datetime,
     parse_salary_text,
+    query_terms,
     requested_page,
     split_skills,
-    title_matches,
 )
-from dreamjob.pipeline import safe_xml
+from dreamjob.pipeline.dedup import strip_accents
 
 try:  # pragma: no cover - selectolax is a declared dependency
     # selectolax 1.0 dropped the Modest backend (selectolax.parser.HTMLParser);
@@ -80,16 +81,20 @@ except ImportError:  # pragma: no cover
 
 log = logging.getLogger(__name__)
 
-SITEMAP = "https://www.actiris.brussels/sitemapoffers-{language}.xml"
-SITEMAP_NS = "{http://www.sitemaps.org/schemas/sitemap/0.9}"
-#: One plan item is one slice of the index; 50 offers is one request for the
-#: sitemap plus fifty for the adverts (plan 7: "50 offers for board.actiris").
-OFFERS_PER_PAGE = 50
-#: Offers older than this are dropped before the slice is taken: 18,073 of the
-#: 22,950 listed offers had been modified since July, and the tail goes back to
-#: 2023 (plan 2.3).
+SEARCH = "https://www.actiris.brussels/api/Offer/GetAllOffers"
+ADVERT = "https://www.actiris.brussels/fr/citoyens/detail-offre-d-emploi/?reference={reference}"
+#: Adverts read per page of the plan item.  At 2 s a request, 25 adverts and
+#: their searches fit the 90 s the collection worker gives one page; 50 do not.
+OFFERS_PER_PAGE = 25
+#: The site matches any word of a keyword, so "project manager" alone answers
+#: about 1,000 offers over the 60 days.
+#: shortcut: older matches past the 2,000 newest are not read (a warning says
+#: so), page through the search if a campaign ever needs them.
+SEARCH_SIZE = 2000
+#: One search each, inside the same 90 s.
+MAX_KEYWORDS = 10
+#: The search also holds offers that were last touched months ago.
 DEFAULT_MAX_AGE_DAYS = 60
-LANGUAGES = ("nl", "fr")
 
 #: "Gecreëerd op 09 september 2026" / "Créé le 09 septembre 2026".
 _STATED_DATE_RE = re.compile(r"(\d{1,2})\s+([^\W\d_]{3,12})\s+(\d{4})", re.UNICODE)
@@ -117,6 +122,26 @@ _EMPLOYER_LABELS = (
     "name of the employer",
 )
 
+#: What the page prints as the employer of an offer passed on by VDAB, Le Forem or
+#: ADG when it names none ("offer from another region").
+_NO_EMPLOYER = "offre d'une autre region"
+
+
+def _word_pattern(word: str) -> re.Pattern[str]:
+    """Match ``word`` at the start of a title word, so Dutch compounds count.
+
+    "data" finds "Datawarehouse"; a word of three letters or fewer must be the
+    whole word, or "ai" would find "aide" and "it" every "Italian".
+    """
+    end = r"(?!\w)" if len(word) <= 3 else ""
+    return re.compile(rf"(?<!\w){re.escape(word)}{end}")
+
+
+def _words(keyword: str) -> list[str]:
+    """The words of ``keyword``, without the signs between them: "UX / UI" is two."""
+    found = re.findall(r"[\w+#.]+", strip_accents(keyword).lower())
+    return [word.rstrip(".") for word in found if re.search(r"\w", word)]
+
 
 @register_adapter
 class ActirisAdapter(VacancySourceAdapter):
@@ -131,12 +156,12 @@ class ActirisAdapter(VacancySourceAdapter):
     base_confidence = 0.85
     legal_notes = (
         "Public employment service of the Brussels-Capital Region; public-sector "
-        "information, no key required. robots.txt publishes the offer sitemaps and "
-        "disallows /media/ only."
+        "information, no key required. The site has no robots.txt. Its legal notice "
+        "allows use for looking for a job, with the source cited."
     )
     capabilities = AdapterCapabilities(
-        keyword_search=False,        # the index is a sitemap; filtering is client-side
-        location_filter=False,       # every offer is in the Brussels region
+        keyword_search=True,
+        location_filter=False,
         company_lookup=False,
         pagination=True,
         max_results_per_query=OFFERS_PER_PAGE,
@@ -146,40 +171,26 @@ class ActirisAdapter(VacancySourceAdapter):
     def plan(self, directives: dict, composite_profile: dict, caps: dict) -> list[PlanItem]:
         keywords = keywords_from(directives, composite_profile)
         pages = max(1, int(caps.get("max_pages_per_source") or 2))
-        language = str(directives.get("language") or "nl").lower()
-        if language not in LANGUAGES:
-            language = "nl"
-        # One item for the whole search, paged through by the pipeline.
-        #
-        # This used to return one item *per page*, each carrying its own
-        # ``page``.  It never worked: ``collection._run_page`` re-issues a plan
-        # item once per page with its own counter written into
-        # ``native_query["page"]`` (see :func:`requested_page`), so every one of
-        # those twenty items was fetched as page 1.  The same fifty adverts were
-        # read twenty times, offers 51-1000 were never read at all, and the rows
-        # were indistinguishable on the collection screen because the only thing
-        # separating them - the page - had been overwritten before the first
-        # request went out.  ``estimated_pages`` is how an adapter asks for
-        # depth; one item is how it asks for one search.
+        # One item for the whole search: collection re-issues it once per page
+        # with its own ``page``, so items that differ only by page would all
+        # read page 1 (see :func:`requested_page`).
         return [
             PlanItem(
                 adapter_key=self.key,
                 native_query={
-                    "language": language,
                     "offers_per_page": OFFERS_PER_PAGE,
                     "max_age_days": DEFAULT_MAX_AGE_DAYS,
                     "keywords": keywords,
-                    "title_filter": bool(caps.get("title_filter")),
                 },
                 rationale=(
                     "Actiris is the Brussels public employment service; its offers "
                     "name distinct SME employers that no ATS board carries. "
-                    f"The {pages * OFFERS_PER_PAGE} most recently modified offers, "
+                    f"Up to {pages * OFFERS_PER_PAGE} offers whose title matches, "
                     "newest first"
                 ),
                 estimated_pages=pages,
-                # one sitemap read plus one advert per offer, at 2 s each
-                estimated_seconds=2 * (OFFERS_PER_PAGE + 1) * pages,
+                # one search per keyword plus one advert per offer, at 2 s each
+                estimated_seconds=2 * (OFFERS_PER_PAGE + max(1, len(keywords))) * pages,
                 caps={"max_records": OFFERS_PER_PAGE * pages},
             )
         ]
@@ -187,95 +198,106 @@ class ActirisAdapter(VacancySourceAdapter):
     # -- fetch (IR-102, FR-182, FR-185) -------------------------------------
     async def fetch(self, item: PlanItem) -> list[RawRecord]:
         query = self.native_query(item)
-        language = str(query.get("language") or "nl").lower()
-        if language not in LANGUAGES:
-            language = "nl"
-        per_page = max(1, int(query.get("offers_per_page") or OFFERS_PER_PAGE))
+        per_page = int(query.get("offers_per_page") or OFFERS_PER_PAGE)
+        per_page = max(1, min(OFFERS_PER_PAGE, per_page))
         page = requested_page(query) or 1
         max_age = int(query.get("max_age_days") or DEFAULT_MAX_AGE_DAYS)
 
-        sitemap_url = SITEMAP.format(language=language)
-        sitemap = await self._get(sitemap_url, headers={"Accept": "application/xml"})
-        if sitemap is None:
-            # Blocked, or the index itself is unreachable: settle() turns both
-            # into the right exception rather than "no offers today".
-            return self.settle([], nothing_to_fetch=self._nothing_to_fetch())
-
-        offers = self.recent_offers(sitemap.text, max_age)
+        found: dict[str, dict[str, Any]] = {}
+        keywords = query_terms(query)[:MAX_KEYWORDS] or [""]
+        for keyword in keywords:
+            for offer in await self._search(keyword, max_age):
+                found.setdefault(str(offer["reference"]), offer)
+        if 0 < self.fetch_outcome.ok < len(keywords):
+            # A page is a slice of every search together: with one missing, the
+            # slices move and the next pages skip offers.
+            raise SourceUnavailable(f"[{self.key}] {self.fetch_outcome.summary()}")
+        # Newest first, then the highest reference, so a page is the same slice
+        # whichever keyword found an offer first.
+        offers = sorted(
+            found.values(),
+            key=lambda o: (str(o.get("dateModification") or "")[:10], str(o["reference"])),
+            reverse=True,
+        )
         window = offers[(page - 1) * per_page : page * per_page]
         if not window:
-            log.info(
-                "[%s] page %d is past the end of the %s index (%d offers newer than %d days)",
-                self.key, page, language, len(offers), max_age,
-            )
-            return []
+            log.info("[%s] page %d is past the end of %d offers", self.key, page, len(offers))
+            # Every search answered, in a form still understood: not a broken parser.
+            self.record_stated_empty(self.fetch_outcome.ok)
+            return self.settle([])
 
         records: list[RawRecord] = []
         for offer in window:
-            advert = await self._get(offer["url"])
+            url = ADVERT.format(reference=offer["reference"])
+            advert = await self._get(url)
             if advert is None:
                 continue
             records.append(
                 RawRecord(
-                    url=offer["url"],
+                    url=url,
                     content=advert.text,
                     content_type="text/html",
                     raw_document_id=advert.raw_document_id,
                     meta={
-                        "language": language,
-                        "reference": offer["reference"],
-                        "lastmod": offer["lastmod"],
-                        "keywords": query.get("keywords") or [],
-                        "title_filter": bool(query.get("title_filter")),
+                        "lastmod": offer.get("dateModification"),
+                        # The advert page often shows the postcode alone, or nothing.
+                        "place": " - ".join(
+                            str(v) for v in (
+                                offer.get("codePostal"),
+                                offer.get("communeFr") or offer.get("communeNl"),
+                            ) if v
+                        ),
+                        "country": offer.get("codePays"),
                     },
                 )
             )
         if not records:
-            # Fifty adverts were asked for and none answered: that is a broken
+            # Every advert was asked for and none answered: that is a broken
             # source, not a page with nothing on it (FR-185).
             raise SourceUnavailable(f"[{self.key}] {self.fetch_outcome.summary()}")
-        return self.settle(records, nothing_to_fetch=self._nothing_to_fetch())
+        return self.settle(records)
 
-    def _nothing_to_fetch(self) -> str:
-        return "the offer sitemap could not be read, so no advert was named"
-
-    # -- the index ----------------------------------------------------------
-    @classmethod
-    def recent_offers(cls, sitemap_xml: str, max_age_days: int = DEFAULT_MAX_AGE_DAYS,
-                      today: datetime | None = None) -> list[dict[str, Any]]:
-        """Offers modified within the window, newest first.
-
-        The index reaches back to 2023 and is not ordered, so taking it as it
-        comes would spend a campaign's whole request budget on adverts that
-        closed years ago.
-        """
-        text = sitemap_xml.lstrip("﻿ \t\r\n")
-        root = safe_xml.fromstring(text)
-        cutoff = ((today or datetime.now(UTC)) - timedelta(days=max_age_days)).date()
-        offers: list[dict[str, Any]] = []
-        for node in root.iter(f"{SITEMAP_NS}url"):
-            loc = (node.findtext(f"{SITEMAP_NS}loc") or "").strip()
-            lastmod = (node.findtext(f"{SITEMAP_NS}lastmod") or "").strip()
-            if not loc:
-                continue
-            try:
-                modified = datetime.fromisoformat(lastmod[:10]).date()
-            except ValueError:
-                continue
-            if modified < cutoff:
-                continue
-            offers.append(
-                {"url": loc, "lastmod": lastmod[:10], "reference": cls.reference_of(loc)}
+    async def _search(self, keyword: str, max_age_days: int) -> list[dict[str, Any]]:
+        """The recent offers whose Dutch or French title holds every word of ``keyword``."""
+        since = (datetime.now(UTC) - timedelta(days=max_age_days)).date().isoformat()
+        answer = await self._get(
+            SEARCH,
+            method="POST",
+            json={
+                "offreFilter": {
+                    "texte": keyword,
+                    "keywordSearchType": "Titre",
+                    "dateDerniereModification": since,
+                },
+                "pageOption": {"page": 1, "pageSize": SEARCH_SIZE, "from": 0},
+            },
+            headers={"Accept": "application/json"},
+        )
+        if answer is None:
+            return []
+        try:
+            body = json.loads(answer.text)
+            offers = list(body["offers"])
+        except (ValueError, KeyError, TypeError) as exc:
+            raise SourceUnavailable(f"[{self.key}] the search no longer answers offers") from exc
+        if offers and not any(
+            o.get("reference") and (o.get("titreFr") or o.get("titreNl")) for o in offers
+        ):
+            raise SourceUnavailable(f"[{self.key}] the offers have no reference or title any more")
+        if (body.get("total") or 0) > len(offers):
+            log.warning(
+                "[%s] %r: only the %d newest of %s offers were read",
+                self.key, keyword, len(offers), body["total"],
             )
-        # Newest first, and within one day the highest reference first, so the
-        # slice a plan item takes is stable between the plan and the run.
-        offers.sort(key=lambda o: (o["lastmod"], o["reference"]), reverse=True)
-        return offers
-
-    @staticmethod
-    def reference_of(url: str) -> str:
-        match = re.search(r"reference=(\d+)", url)
-        return match.group(1) if match else ""
+        words = [_word_pattern(word) for word in _words(keyword)]
+        return [
+            offer for offer in offers
+            if offer.get("reference") and any(
+                all(word.search(strip_accents(unescape(offer.get(title) or "")).lower())
+                    for word in words)
+                for title in ("titreFr", "titreNl")
+            )
+        ]
 
     # -- parse (FR-183) -----------------------------------------------------
     def parse(self, raw: RawRecord) -> list[dict]:
@@ -291,18 +313,19 @@ class ActirisAdapter(VacancySourceAdapter):
         title = title_node.text(strip=True) if title_node else ""
         if not title:
             return []
-        keywords = raw.meta.get("keywords") or []
-        if raw.meta.get("title_filter") and not title_matches(title, keywords):
-            return []
 
         facts = self._facts(main)
+        place = raw.meta.get("place") or facts.get("place") or None
         table = self._apply_table(main)
         description = self._description(main)
-        language = normalise_language(raw.meta.get("language"), description)
+        # The French page also carries the adverts that exist in Dutch only.
+        language = normalise_language(None, description)
 
         employer = next(
             (v for label, v in table.items() if label in _EMPLOYER_LABELS), ""
         ) or next(iter(table.values()), "")
+        if strip_accents(employer).lower().replace("’", "'") == _NO_EMPLOYER:
+            employer = ""
         apply_url = self._apply_url(main, raw.url)
         channel, target = application_route(apply_url, description)
         required, desirable = split_skills(description)
@@ -324,12 +347,12 @@ class ActirisAdapter(VacancySourceAdapter):
                 "description": description,
                 "required_skills": required,
                 "desirable_skills": desirable,
-                "location": facts.get("place"),
+                "location": place,
                 # <main data-gtmCountry="België"> is the page's own statement;
                 # BE is the fallback because Actiris is the Brussels PES and
                 # its coverage is declared as BE.
                 "country": country_from_location(
-                    self._attr(main, "data-gtmCountry"), facts.get("place")
+                    self._attr(main, "data-gtmCountry"), raw.meta.get("country"), place
                 ) or "BE",
                 "work_arrangement": normalise_work_arrangement(description[:2000]),
                 "contract_type": contract,

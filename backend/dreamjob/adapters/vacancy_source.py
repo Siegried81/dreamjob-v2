@@ -117,6 +117,11 @@ _NL_RE = re.compile(r"\n{3,}")
 #: Boards serve HTML-escaped HTML (Greenhouse documents it; arbeitnow and EURES
 #: do it); a doubly-escaped one exists and a hall of mirrors does not.
 _MAX_UNESCAPE_ROUNDS = 3
+#: Tags left in flattened text: an escaped document sat inside real markup.  By
+#: name, so that "Vec<T>" in an advert is not taken for one.
+_LEFTOVER_TAG_RE = re.compile(
+    r"</?(?:p|div|li|ul|ol|h[1-6]|br|strong|em|span|b|i|u|a)(?:\s[^<>]*)?/?>", re.IGNORECASE
+)
 
 
 def html_to_text(markup: str | None) -> str:
@@ -150,9 +155,12 @@ def html_to_text(markup: str | None) -> str:
         for node in tree.css("script, style, noscript"):
             node.decompose()
         text = tree.body.text(separator="") if tree.body else tree.text(separator="")
-        return _tidy(text)
-    stripped = _SCRIPT_RE.sub(" ", marked)
-    return _tidy(html_lib.unescape(_TAG_RE.sub("", stripped)))
+    else:
+        text = html_lib.unescape(_TAG_RE.sub("", _SCRIPT_RE.sub(" ", marked)))
+    if re.search(r"</(?:p|div|li|h[1-6])>", text, re.IGNORECASE):
+        text = _BLOCK_TAG_RE.sub(lambda m: "\n" + m.group(0), text)
+        text = html_lib.unescape(_LEFTOVER_TAG_RE.sub("", text))
+    return _tidy(text)
 
 
 def _tidy(text: str) -> str:
@@ -481,6 +489,41 @@ _COUNTRY_CODES = {
     "czech republic": "CZ", "czechia": "CZ", "romania": "RO", "bulgaria": "BG",
     "greece": "GR", "hungary": "HU", "croatia": "HR", "slovakia": "SK", "slovenia": "SI",
     "estonia": "EE", "latvia": "LV", "lithuania": "LT", "canada": "CA", "india": "IN",
+    # The same countries as French, Dutch, German and Spanish adverts write them.
+    "bélgica": "BE", "belgica": "BE", "niederlande": "NL", "países bajos": "NL",
+    "frankrijk": "FR", "frankreich": "FR", "francia": "FR", "duitsland": "DE", "alemania": "DE",
+    "luxemburgo": "LU", "royaume-uni": "GB", "verenigd koninkrijk": "GB",
+    "vereinigtes königreich": "GB", "reino unido": "GB", "scotland": "GB",
+    "états-unis": "US", "verenigde staten": "US", "vereinigte staaten": "US",
+    "estados unidos": "US", "irlande": "IE", "ierland": "IE", "irland": "IE", "irlanda": "IE",
+    "españa": "ES", "spanje": "ES", "spanien": "ES", "italie": "IT", "italië": "IT",
+    "italien": "IT", "pologne": "PL", "polen": "PL", "polonia": "PL", "suède": "SE",
+    "zweden": "SE", "schweden": "SE", "suecia": "SE", "danemark": "DK", "denemarken": "DK",
+    "dänemark": "DK", "dinamarca": "DK", "norvège": "NO", "noorwegen": "NO", "norwegen": "NO",
+    "noruega": "NO", "finlande": "FI", "finnland": "FI", "finlandia": "FI", "autriche": "AT",
+    "oostenrijk": "AT", "österreich": "AT", "zwitserland": "CH", "schweiz": "CH", "suiza": "CH",
+    "roumanie": "RO", "roemenië": "RO", "rumänien": "RO", "rumania": "RO", "inde": "IN",
+    "indien": "IN",
+    # Named beside a country above, an unknown one would leave that country alone.
+    # Georgia, Jordan, Lebanon and Panama are left out: they are also American places.
+    "brazil": "BR", "brasil": "BR", "brésil": "BR", "brazilië": "BR", "brasilien": "BR",
+    "mexico": "MX", "méxico": "MX", "mexique": "MX", "mexiko": "MX", "argentina": "AR",
+    "argentine": "AR", "argentinië": "AR", "argentinien": "AR", "chile": "CL", "chili": "CL",
+    "colombia": "CO", "colombie": "CO", "kolumbien": "CO", "peru": "PE", "perú": "PE",
+    "uruguay": "UY", "ecuador": "EC", "costa rica": "CR", "australia": "AU",
+    "australie": "AU", "australië": "AU", "australien": "AU", "new zealand": "NZ",
+    "japan": "JP", "japon": "JP", "japón": "JP", "china": "CN", "chine": "CN",
+    "hong kong": "HK", "taiwan": "TW", "south korea": "KR", "singapore": "SG",
+    "singapour": "SG", "singapur": "SG", "malaysia": "MY", "indonesia": "ID",
+    "thailand": "TH", "vietnam": "VN", "philippines": "PH", "pakistan": "PK",
+    "bangladesh": "BD", "sri lanka": "LK", "israel": "IL", "israël": "IL", "turkey": "TR",
+    "türkiye": "TR", "turquie": "TR", "turkije": "TR", "türkei": "TR", "turquía": "TR",
+    "united arab emirates": "AE", "uae": "AE", "saudi arabia": "SA", "qatar": "QA",
+    "egypt": "EG", "morocco": "MA", "maroc": "MA", "marokko": "MA", "marruecos": "MA",
+    "tunisia": "TN", "tunisie": "TN", "south africa": "ZA", "nigeria": "NG", "kenya": "KE",
+    "ukraine": "UA", "serbia": "RS", "serbie": "RS", "moldova": "MD", "albania": "AL",
+    "north macedonia": "MK", "bosnia and herzegovina": "BA", "montenegro": "ME",
+    "iceland": "IS", "cyprus": "CY", "malta": "MT", "armenia": "AM", "kazakhstan": "KZ",
 }
 _CITY_COUNTRY = {
     "brussels": "BE", "bruxelles": "BE", "brussel": "BE", "antwerp": "BE", "antwerpen": "BE",
@@ -491,10 +534,11 @@ _CITY_COUNTRY = {
     "diegem": "BE", "waregem": "BE", "roeselare": "BE",
     # The other Brussels municipalities and the Belgian towns adverts name, in
     # the spellings they use.  Left out because another country's town is meant
-    # as often: Hoboken, Waterloo, Essen, Saint-Nicolas.
+    # as often: Hoboken, Waterloo, Essen, Saint-Nicolas, Saint-Gilles without
+    # its postcode.
     "anderlecht": "BE", "auderghem": "BE", "oudergem": "BE", "etterbeek": "BE", "evere": "BE",
     "ganshoren": "BE", "ixelles": "BE", "elsene": "BE", "jette": "BE", "koekelberg": "BE",
-    "molenbeek": "BE", "saint-gilles": "BE", "sint-gillis": "BE", "saint-josse": "BE",
+    "molenbeek": "BE", "1060 saint-gilles": "BE", "sint-gillis": "BE", "saint-josse": "BE",
     "sint-joost": "BE", "schaerbeek": "BE", "schaarbeek": "BE", "uccle": "BE", "ukkel": "BE",
     "watermael-boitsfort": "BE", "watermaal-bosvoorde": "BE", "woluwe": "BE",
     "neder-over-heembeek": "BE", "aartselaar": "BE", "alost": "BE", "beerse": "BE",
@@ -519,9 +563,29 @@ _CITY_COUNTRY = {
 _FRENCH_COMPOUND = r"(?!-(?:croix|en|sur|les|lès)\b)"
 
 
+#: What makes the town before it an American one: "Berlin, Connecticut",
+#: "Dublin, OH".  Left out because a list of towns or a country is meant as
+#: often: Georgia, New York, Washington, and codes such as DE, IN or NH (Noord-Holland).
+_AMERICAN_STATE = (
+    r"\s*,\s*(?:(?i:alabama|alaska|arizona|arkansas|california|colorado|connecticut|delaware"
+    r"|florida|hawaii|idaho|illinois|indiana|iowa|kansas|kentucky|louisiana|maine|maryland"
+    r"|massachusetts|michigan|minnesota|mississippi|missouri|montana|nebraska|nevada"
+    r"|new hampshire|new jersey|new mexico|north carolina|north dakota|ohio|oklahoma|oregon"
+    r"|pennsylvania|rhode island|south carolina|south dakota|tennessee|texas|utah|vermont"
+    r"|virginia(?! water)|west virginia|wisconsin|wyoming)"
+    r"|AZ|CT|FL|IL|KY|MD|MI|MO|NC|NJ|OH|PA|TN|TX|VA|WI)\b"
+)
+
+
 def _countries_named(text: str) -> list[str]:
-    """Every country ``text`` names, or those of its towns when it names none."""
+    """Every country ``text`` names, or those of its towns when it names none.
+
+    A country next to several towns that are all elsewhere is one more entry of
+    a list, so the towns count too: "Berlin, Hamburg, Spanien" is Germany first.
+    A town named with its American state is American.
+    """
     lowered = text.lower().replace("northern ireland", "united kingdom")
+    lowered = lowered.replace("new mexico", "united states")
     codes = [code for name, code in _COUNTRY_CODES.items()
              if re.search(rf"\b{re.escape(name)}\b", lowered)]
     # In capitals only: "us" is also a word.  "US/EU" is open to both.
@@ -529,10 +593,14 @@ def _countries_named(text: str) -> list[str]:
         r"\b(eu|europe|anywhere|worldwide)\b", lowered
     ):
         codes.append("US")
-    return codes or [
-        code for city, code in _CITY_COUNTRY.items()
+    towns = [
+        "US" if re.search(rf"\b(?i:{re.escape(city)}){_AMERICAN_STATE}", text) else code
+        for city, code in _CITY_COUNTRY.items()
         if re.search(rf"\b{re.escape(city)}\b{_FRENCH_COMPOUND}", lowered)
     ]
+    if not codes or (len(towns) > 1 and not set(towns) & set(codes)):
+        return towns + codes
+    return codes
 
 
 def country_from_location(*signals: Any) -> str | None:
@@ -556,6 +624,23 @@ def sole_country(location: str | None) -> str | None:
     hiring area, not the place of the job."""
     several = len(set(_countries_named(str(location or "")))) > 1
     return None if several else country_from_location(location)
+
+
+_PLACE_LABEL_RE = re.compile(
+    r"^\W*(?:standorte?|arbeitsort|locations?|lieu|localisation|locatie|standplaats"
+    r"|ubicación)\s*:\s*([^\n:]{1,160})",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def place_in_text(description: str | None, within: int) -> str | None:
+    """What the advert writes after "Location:", for a source whose own location
+    field is empty.  The label must start in the first ``within`` characters, markup
+    included; the place is read whole, since "Paris" cut from "Paris, Texas" is
+    another one."""
+    match = _PLACE_LABEL_RE.search(html_to_text(description))
+    limit = len(html_to_text((description or "")[:within]))
+    return match.group(1).strip() if match and match.start() < limit else None
 
 
 _EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]{2,}")

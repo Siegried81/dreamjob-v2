@@ -18,13 +18,16 @@ import base64
 import os
 import secrets
 from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import dns.resolver
 import pytest
 from dreamjob.config import get_settings
-from dreamjob.db.connection import insert_row, query_all, query_one, utcnow
+from dreamjob.db.connection import execute, insert_row, query_all, query_one, utcnow
 from dreamjob.db.repositories import company_domains as repo
+from dreamjob.pipeline import apply_contacts
 from dreamjob.pipeline import company_domains as pipeline
 from dreamjob.pipeline import email_validate as validation
 
@@ -468,3 +471,352 @@ def test_a_link_whose_page_calls_itself_the_company_is_taken(
 
     assert outcome.status == "resolved"
     assert outcome.source == pipeline.SOURCE_VACANCY_LINK
+
+
+# ---------------------------------------------------------------------------
+# A DNS that does not answer
+# ---------------------------------------------------------------------------
+
+
+def _dns(monkeypatch: pytest.MonkeyPatch, mx: Exception, a: Exception) -> None:
+    """Make every MX and A question fail with the given errors."""
+
+    def _fail(self: Any, name: str, rdtype: str, **_: Any) -> None:
+        raise mx if rdtype == "MX" else a
+
+    monkeypatch.setattr(dns.resolver.Resolver, "resolve", _fail)
+
+
+@pytest.mark.parametrize(
+    ("mx", "a", "inconclusive"),
+    [
+        (dns.resolver.LifetimeTimeout, dns.resolver.LifetimeTimeout, True),
+        (dns.resolver.NoNameservers, dns.resolver.NoNameservers, True),
+        (dns.resolver.LifetimeTimeout, dns.resolver.NoAnswer, True),
+        (dns.resolver.NoAnswer, dns.resolver.LifetimeTimeout, True),
+        (dns.resolver.LifetimeTimeout, dns.resolver.NXDOMAIN, False),
+        (dns.resolver.NXDOMAIN, dns.resolver.LifetimeTimeout, False),
+        (dns.resolver.NXDOMAIN, dns.resolver.NXDOMAIN, False),
+        (dns.resolver.NoAnswer, dns.resolver.NoAnswer, False),
+    ],
+)
+def test_only_an_answer_says_a_domain_has_no_mail(
+    monkeypatch: pytest.MonkeyPatch, mx: type, a: type, inconclusive: bool
+) -> None:
+    _dns(monkeypatch, mx(), a())
+
+    result = validation.mx_for("astek.example")
+
+    assert not result.has_mx
+    assert result.inconclusive is inconclusive
+    assert result.refusal == ("unreachable" if inconclusive else "no_mx")
+    # Only a real answer is remembered.
+    assert (query_one("SELECT 1 FROM email_domain_state") is None) is inconclusive
+
+
+def test_an_address_is_not_invalid_because_the_dns_was_silent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _dns(monkeypatch, dns.resolver.LifetimeTimeout(), dns.resolver.LifetimeTimeout())
+
+    assert validation.validate("an.peeters@astek.example").result == validation.UNKNOWN
+    # Not sendable either, shared mailbox or not (the dispatcher takes valid and risky).
+    assert validation.validate("jobs@astek.example").result == validation.UNKNOWN
+
+    # And asked again as soon as the DNS answers, not when the cache expires.
+    _offline(monkeypatch)
+    again = validation.validate("jobs@astek.example", allow_smtp=False)
+    assert (again.result, again.from_cache) == (validation.RISKY, False)
+
+
+@pytest.mark.parametrize(
+    ("error", "days", "walked"),
+    [
+        (dns.resolver.LifetimeTimeout, 4, True),
+        (dns.resolver.LifetimeTimeout, 1, False),
+        (dns.resolver.NXDOMAIN, 4, False),
+    ],
+)
+def test_a_company_the_dns_did_not_answer_for_is_walked_again(
+    monkeypatch: pytest.MonkeyPatch, error: type, days: int, walked: bool
+) -> None:
+    """The second pass finds the domain the first one could not look up."""
+    company_id = _company("Weerwerk Gent BV")
+    _vacancy(company_id)
+    pages = {"weerwerkgent.be": _page(f"<h1>Weerwerk Gent</h1>{_PROSE}", title="Weerwerk Gent")}
+
+    def walk() -> pipeline.DomainPassReport:
+        return asyncio.run(
+            pipeline.resolve_domains(10, use_register=False, egress=_Egress(pages))
+        )
+
+    _dns(monkeypatch, error(), error())
+    assert walk().companies_unresolved == 1
+
+    long_ago = (datetime.now(UTC) - timedelta(days=days)).isoformat(timespec="seconds")
+    execute("UPDATE company_domain_resolution SET resolved_at = ?", (long_ago,))
+    execute("UPDATE apply_domain_probe SET last_probed_at = ?", (long_ago,))
+    _offline(monkeypatch)
+
+    report = walk()
+
+    assert report.companies_visited == int(walked)
+    assert report.companies_resolved == int(walked)
+
+
+def test_a_timeout_stored_as_no_mail_is_walked_again() -> None:
+    """Rows written before the distinction existed say ``no_mx``."""
+    company_id = _company("Weerwerk Gent BV")
+    _vacancy(company_id)
+    repo.record_resolution({"company_id": company_id, "company_name": "x", "status": "unresolved"})
+    repo.record_candidates(
+        company_id,
+        [{"domain": "weerwerkgent.be", "outcome": "no_mx",
+          "reason": "LifetimeTimeout/LifetimeTimeout"}],
+    )
+
+    assert repo.companies_without_domain(10) == []
+    assert repo.companies_without_domain(10, unanswered_before="2999-01-01")
+    # A refresh limited to older verdicts takes it as well.
+    refresh = {"include_resolved": True, "resolved_before": "2000-01-01"}
+    assert repo.companies_without_domain(10, **refresh) == []
+    assert repo.companies_without_domain(10, unanswered_before="2999-01-01", **refresh)
+
+
+@pytest.mark.parametrize(
+    ("outcome", "evidence", "fresh"),
+    [
+        ("no_mx", "LifetimeTimeout/LifetimeTimeout", False),
+        ("no_mx", "LifetimeTimeout/NXDOMAIN", True),
+        ("no_mx", "NXDOMAIN/NXDOMAIN", True),
+        ("unreachable", "HTTP 503", False),
+        ("rejected", "LifetimeTimeout is named on the page", True),
+    ],
+)
+def test_a_stored_timeout_is_trusted_for_days_not_a_month(
+    outcome: str, evidence: str, fresh: bool
+) -> None:
+    """Rows written before the distinction existed say ``no_mx`` for a timeout."""
+    five_days_ago = (datetime.now(UTC) - timedelta(days=5)).isoformat(timespec="seconds")
+    row = {"outcome": outcome, "evidence": evidence, "last_probed_at": five_days_ago}
+
+    assert apply_contacts.probe_is_fresh(row) is fresh
+
+
+def _silent_verdict(company_id: str, days: int, reason: str) -> None:
+    """A company refused ``days`` ago, for this reason."""
+    repo.record_resolution({"company_id": company_id, "company_name": "x", "status": "unresolved"})
+    repo.record_candidates(
+        company_id, [{"domain": "weerwerkgent.be", "outcome": "unreachable", "reason": reason}]
+    )
+    long_ago = (datetime.now(UTC) - timedelta(days=days)).isoformat(timespec="seconds")
+    execute("UPDATE company_domain_resolution SET resolved_at = ?", (long_ago,))
+
+
+def test_companies_never_judged_come_before_the_ones_asked_again() -> None:
+    """Name servers that are down for good must not fill a limited pass."""
+    silent = _company("Weerwerk Gent BV")
+    _vacancy(silent)
+    _vacancy(silent, title="Second posting")
+    _silent_verdict(silent, 4, "NoNameservers/NoNameservers")
+    new = _company("Nieuw Bedrijf BV")
+    _vacancy(new)
+
+    rows = repo.companies_without_domain(10, unanswered_before="2999-01-01")
+
+    assert [row["company_id"] for row in rows] == [new, silent]
+    # A refresh judges the old verdicts again, so they don't wait behind the new.
+    rows = repo.companies_without_domain(10, include_resolved=True, resolved_before="2999-01-01")
+    assert [row["company_id"] for row in rows] == [silent, new]
+
+
+@pytest.mark.parametrize(
+    ("days", "reason", "found"),
+    [
+        (4, "NoNameservers/NoNameservers", True),
+        (4, "DNS lookup failed", True),
+        (1, "NoNameservers/NoNameservers", False),
+        (4, "NXDOMAIN/NXDOMAIN", False),
+    ],
+)
+def test_the_contact_pass_asks_again_after_a_silent_dns(
+    monkeypatch: pytest.MonkeyPatch, days: int, reason: str, found: bool
+) -> None:
+    company_id = _company("Weerwerk Gent BV")
+    _vacancy(company_id)
+    _silent_verdict(company_id, days, reason)
+    _offline(monkeypatch)
+    pages = {"weerwerkgent.be": _page(f"<h1>Weerwerk Gent</h1>{_PROSE}", title="Weerwerk Gent")}
+
+    domain, _, _ = asyncio.run(
+        apply_contacts.derived_domain(
+            {"company_id": company_id, "company_name": "Weerwerk Gent BV", "country": "BE"},
+            egress=_Egress(pages),
+        )
+    )
+
+    assert domain == ("weerwerkgent.be" if found else "")
+
+
+@pytest.mark.parametrize("module", ["ladder", "candidates", "contacts"])
+def test_an_old_silence_is_not_answered_from_the_mx_cache(
+    monkeypatch: pytest.MonkeyPatch, module: str
+) -> None:
+    """An older row can hold a timeout as "no mail" for a week in the MX cache."""
+    four_days_ago = (datetime.now(UTC) - timedelta(days=4)).isoformat(timespec="seconds")
+    domain = "weerwerkgent.be"
+    company_id = _company("Weerwerk Gent BV")
+    validation.repo.save_domain_state(
+        domain, {"has_mx": 0, "mx_hosts": [], "mx_checked_at": four_days_ago}
+    )
+    pipeline.apply_repo.record_domain_probe(
+        domain, "no_mx", company_id=company_id, evidence="LifetimeTimeout/LifetimeTimeout"
+    )
+    execute("UPDATE apply_domain_probe SET last_probed_at = ?", (four_days_ago,))
+    monkeypatch.setattr(
+        validation, "_resolve_mx",
+        lambda d: validation.MXResult(has_mx=True, hosts=[f"mail.{d}"]),
+    )
+    page = _page(f"<h1>Weerwerk Gent</h1>{_PROSE}", title="Weerwerk Gent")
+    egress = _Egress({domain: page})
+
+    if module == "contacts":
+        verdict = asyncio.run(
+            apply_contacts.confirm_domain(domain, "Weerwerk Gent BV", egress=egress)
+        )
+        assert verdict.outcome == "confirmed"
+    elif module == "ladder":
+        company = {"company_id": company_id, "company_name": "Weerwerk Gent BV"}
+        verdict = asyncio.run(
+            pipeline.judge(domain, company, source="x", market="BE", egress=egress)
+        )
+        assert verdict.outcome != "no_mx"
+    else:
+        outcome = pipeline.DomainOutcome(company_id, "Weerwerk Gent BV", 1)
+        live = asyncio.run(
+            pipeline._with_mail_exchanger([(domain, "x", "")], company_id, outcome)
+        )
+        assert [item[0] for item in live] == [domain]
+
+
+@pytest.mark.parametrize(
+    ("days", "reason", "selected"),
+    [
+        (4, "LifetimeTimeout/LifetimeTimeout", True),
+        (1, "LifetimeTimeout/LifetimeTimeout", False),
+        (4, "NXDOMAIN/NXDOMAIN", False),
+    ],
+)
+def test_the_contact_passes_select_a_company_the_dns_did_not_answer_for(
+    days: int, reason: str, selected: bool
+) -> None:
+    from dreamjob.db.repositories import apply as apply_repo
+
+    company_id = _company("Weerwerk Gent BV")
+    _vacancy(company_id)
+    _silent_verdict(company_id, days, reason)
+    apply_repo.record_resolution(company_id, {"status": "unreachable"})
+    execute(
+        "UPDATE apply_contact_resolution SET resolved_at = ?",
+        ((datetime.now(UTC) - timedelta(days=days)).isoformat(timespec="seconds"),),
+    )
+
+    def ids(rows: list[dict[str, Any]]) -> list[str]:
+        return [row["company_id"] for row in rows]
+
+    expected = [company_id] if selected else []
+    assert ids(apply_repo.companies_needing_contact(10)) == expected
+    assert ids(
+        apply_repo.companies_needing_contact(
+            10, include_resolved=True, resolved_before="2000-01-01"
+        )
+    ) == expected
+    assert ids(apply_repo.all_companies_for_contact(10)) == expected
+
+    # A company never looked at goes first, even with fewer vacancies.
+    _vacancy(company_id, title="Second posting")
+    new = _company("Nieuw Bedrijf BV")
+    _vacancy(new)
+    assert ids(apply_repo.companies_needing_contact(10, order="vacancies")) == [new, *expected]
+
+
+def test_a_mail_exchanger_found_after_a_silence_is_not_asked_for_twice(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The second question of one pass could time out and lose the answer."""
+    answers = [
+        validation.MXResult(has_mx=True, hosts=["mail.weerwerkgent.be"]),
+        validation.MXResult(has_mx=False, error="LifetimeTimeout", inconclusive=True),
+    ]
+    monkeypatch.setattr(validation, "_resolve_mx", lambda _d: answers.pop(0))
+
+    first = validation.mx_for("weerwerkgent.be", recheck_negative=True)
+    second = validation.mx_for("weerwerkgent.be", recheck_negative=True)
+
+    assert first.has_mx and second.has_mx and second.from_cache
+
+
+@pytest.mark.parametrize(
+    ("days", "has_mx", "selected", "verdict"),
+    [(4, True, True, "risky"), (4, False, True, None), (1, True, False, "risky")],
+)
+def test_a_contact_the_dns_was_silent_for_is_checked_again(
+    monkeypatch: pytest.MonkeyPatch, days: int, has_mx: bool, selected: bool, verdict: str | None
+) -> None:
+    from dreamjob.db.repositories import apply as apply_repo
+    from dreamjob.db.repositories import contacts as contacts_repo
+
+    company_id = _company("Weerwerk Gent BV")
+    _vacancy(company_id)
+    _dns(monkeypatch, dns.resolver.LifetimeTimeout(), dns.resolver.LifetimeTimeout())
+    silent = validation.validate("jobs@weerwerkgent.be")
+    contact_id, _ = contacts_repo.upsert_contact(
+        {
+            "company_id": company_id,
+            "email": "jobs@weerwerkgent.be",
+            "email_validation": silent.result,
+            "email_validation_detail": silent.detail,
+            "shareable": 1,
+        }
+    )
+    apply_repo.record_resolution(company_id, {"status": "reachable"})
+    execute(
+        "UPDATE apply_contact_resolution SET resolved_at = ?",
+        ((datetime.now(UTC) - timedelta(days=days)).isoformat(timespec="seconds"),),
+    )
+
+    # One campaign's private address is not one the ladder can check again.
+    execute("UPDATE contact SET shareable = 0, owning_campaign_id = 'other'")
+    assert apply_repo.companies_needing_contact(10) == []
+    execute("UPDATE contact SET shareable = 1, owning_campaign_id = NULL")
+
+    expected = [company_id] if selected else []
+    for rows in (
+        apply_repo.companies_needing_contact(10),
+        apply_repo.all_companies_for_contact(10),
+    ):
+        assert [row["company_id"] for row in rows] == expected
+
+    _offline(monkeypatch)
+    monkeypatch.setattr(
+        validation, "_resolve_mx",
+        lambda d: validation.MXResult(has_mx=has_mx, hosts=[f"mail.{d}"] if has_mx else []),
+    )
+    # Another page checked the address first: the stored contact still learns it.
+    validation.validate("jobs@weerwerkgent.be", allow_smtp=False)
+    checked_at = "2026-01-02T03:04:05+00:00"
+    execute("UPDATE email_validation_cache SET checked_at = ?", (checked_at,))
+    outcome = asyncio.run(
+        apply_contacts.resolve_company(
+            {"company_id": company_id, "company_name": "Weerwerk Gent BV"},
+            egress=_Egress({}),
+        )
+    )
+
+    stored = query_one("SELECT * FROM contact WHERE id = ?", (contact_id,))
+    assert stored["email_validation"] == (verdict or "invalid")
+    assert stored["email_validated_at"] == checked_at, "the date of the check, not of the copy"
+    assert (outcome.status == "reachable") is has_mx
+    if has_mx:
+        assert outcome.validation == verdict
+        assert apply_repo.companies_needing_contact(10) == []

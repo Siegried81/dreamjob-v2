@@ -21,7 +21,7 @@ are what the ranked list means:
 from __future__ import annotations
 
 import math
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from typing import Any
 
 from dreamjob.db.connection import (
@@ -531,45 +531,74 @@ def create_opportunity(job_seeker_id: str, campaign_id: str, values: dict) -> st
 
 
 def update_opportunity(
-    opportunity_id: str, values: dict, *, job_seeker_id: str | None = None
-) -> None:
+    opportunity_id: str, values: dict, *, job_seeker_id: str | None = None,
+    unchanged: dict[str, Any] | None = None,
+) -> bool:
     """Update one opportunity, filtering on its owner whenever the caller knows it.
 
     ``opportunity`` is private (FR-101), so the owner belongs in the ``WHERE``
     clause and not in a promise the caller made earlier.  The parameter is
     optional because the pipeline reaches rows it has already read through an
-    owner-filtered query.
+    owner-filtered query.  ``unchanged`` holds column values the row must still
+    have for the write to happen; the answer is ``False`` when it did not.
     """
     if not values:
-        return
+        return False
+    unchanged = unchanged or {}
     payload = {**values, "updated_at": utcnow()}
-    if not job_seeker_id:
+    if not job_seeker_id and not unchanged:
         update_row("opportunity", opportunity_id, payload)
         invalidate_active_seeker_cache()
-        return
+        return True
     encoded = {k: (to_json(v) if isinstance(v, dict | list) else v) for k, v in payload.items()}
-    check_identifiers(encoded)
+    check_identifiers({**encoded, **unchanged})
     assignments = ", ".join(f"{k}=:{k}" for k in encoded)
     encoded["__id"] = opportunity_id
     encoded["__seeker"] = job_seeker_id
+    encoded |= {f"__was_{k}": v for k, v in unchanged.items()}
+    same = "".join(f" AND {k} IS :__was_{k}" for k in unchanged)
     with write_tx() as conn:
-        conn.execute(
+        written = conn.execute(
             f"UPDATE opportunity SET {assignments} "
-            "WHERE id = :__id AND job_seeker_id = :__seeker",
+            f"WHERE id = :__id AND (:__seeker IS NULL OR job_seeker_id = :__seeker){same}",
             encoded,
-        )
+        ).rowcount
     invalidate_active_seeker_cache()
+    return written > 0
 
 
 def upsert_synthesised(
-    job_seeker_id: str, campaign_id: str, values: dict, existing: dict | None
+    job_seeker_id: str,
+    campaign_id: str,
+    values: dict,
+    existing: dict | None,
+    *,
+    clear: Collection[str] = (),
 ) -> tuple[str, bool]:
-    """Insert or refresh one synthesised opportunity.  Returns ``(id, created)``."""
+    """Insert or refresh one synthesised opportunity.  Returns ``(id, created)``.
+
+    ``clear`` names the score columns the refresh makes wrong.  They are emptied
+    in the same write, so the row never shows new wording with an old score.
+    """
     fields = _restrict(values, SYNTHESIS_FIELDS)
     if existing is None:
         return create_opportunity(job_seeker_id, campaign_id, fields), True
     if not _replaces_placement(fields, existing):
         fields = {k: v for k, v in fields.items() if k not in PLACEMENT_FIELDS}
+    was_stated = bool(existing.get("comp_is_stated"))
+    if bool(fields.get("comp_is_stated")) == was_stated and (
+        not was_stated
+        or all(
+            fields.get(k) in (None, existing.get(k))
+            for k in ("comp_min", "comp_max", "comp_currency")
+        )
+    ):
+        # A posting that names no salary does not erase the estimate, nor one that
+        # names the same single bound the other bound pricing gave it (FR-264).
+        fields = {
+            k: v for k, v in fields.items() if k not in COMPENSATION_FIELDS or v is not None
+        }
+    fields |= dict.fromkeys(clear)
     update_opportunity(existing["id"], fields, job_seeker_id=job_seeker_id)
     return str(existing["id"]), False
 
@@ -599,10 +628,33 @@ def _replaces_placement(fields: dict, existing: dict) -> bool:
     )
 
 
-def save_scores(opportunity_id: str, values: dict, *, job_seeker_id: str | None = None) -> None:
-    """Write sub-scores only.  Never touches manual order or user state (FR-284)."""
-    update_opportunity(
-        opportunity_id, _restrict(values, SCORE_FIELDS), job_seeker_id=job_seeker_id
+def save_scores(
+    opportunity_id: str,
+    values: dict,
+    *,
+    job_seeker_id: str | None = None,
+    scored: dict | None = None,
+) -> bool:
+    """Write sub-scores only.  Never touches manual order or user state (FR-284).
+
+    ``scored`` is the row the scorer read.  A run lasts minutes, so the posting
+    may have been edited since: the score is then dropped, not stored on wording
+    it is not about, and the answer is ``False``.  An estimated salary, or the
+    missing end of a stated one, is left out of the comparison, because the
+    pricing pass may fill it in meanwhile.
+    """
+    unchanged: dict[str, Any] = {}
+    if scored:
+        unchanged = {f: scored.get(f) for f in ("title", "description", "location", "posted_at")}
+        unchanged["comp_is_stated"] = 1 if scored.get("comp_is_stated") else 0
+        if scored.get("comp_is_stated"):
+            stated = ("comp_min", "comp_max", "comp_currency")
+            unchanged |= {f: scored[f] for f in stated if scored.get(f) is not None}
+    return update_opportunity(
+        opportunity_id,
+        _restrict(values, SCORE_FIELDS),
+        job_seeker_id=job_seeker_id,
+        unchanged=unchanged,
     )
 
 

@@ -396,7 +396,7 @@ def test_the_pre_rank_pages_through_the_corpus_without_losing_rows(db, monkeypat
 
     def spy(opportunity_id, columns, **kwargs):
         saved.append(opportunity_id)
-        real(opportunity_id, columns, **kwargs)
+        return real(opportunity_id, columns, **kwargs)
 
     monkeypatch.setattr(repo, "save_scores", spy)
 

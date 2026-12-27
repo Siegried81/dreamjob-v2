@@ -28,12 +28,36 @@ CANDIDATE_TABLE = "company_domain_candidate"
 # ---------------------------------------------------------------------------
 
 
+#: One candidate the DNS never answered for.  The stored reason is read rather
+#: than the outcome, because the reason names the DNS error
+#: (``<MX error>/<A error>``) and the outcome does not; an ``NXDOMAIN`` on the
+#: second question is an answer.
+DNS_UNANSWERED = (
+    "k.outcome IN ('no_mx', 'unreachable')"
+    " AND (k.reason LIKE '%LifetimeTimeout%' OR k.reason LIKE '%NoNameservers%'"
+    "      OR k.reason LIKE 'DNS lookup failed%')"
+    " AND k.reason NOT LIKE '%/NXDOMAIN'"
+)
+
+
+def dns_unanswered(company_id: str) -> bool:
+    """Whether the DNS stayed silent for one of this company's candidates.
+
+    Such a verdict is worth asking again within days, not after a month.
+    """
+    return query_one(
+        f"SELECT 1 AS hit FROM {CANDIDATE_TABLE} k WHERE k.company_id = ? AND {DNS_UNANSWERED}",
+        (company_id,),
+    ) is not None
+
+
 def companies_without_domain(
     limit: int = 1000,
     *,
     include_resolved: bool = False,
     resolved_before: str | None = None,
     company_ids: list[str] | None = None,
+    unanswered_before: str | None = None,
 ) -> list[dict[str, Any]]:
     """Companies with vacancies and no domain, biggest vacancy count first.
 
@@ -42,23 +66,34 @@ def companies_without_domain(
     issue a follow-up query per company; the pipeline decides what to do when
     both are empty.  ``company_ids`` narrows it to a known set, which is how the
     enrichment pass resolves the companies it is about to profile.
+
+    A company with a verdict is skipped, except when the verdict is older than
+    ``unanswered_before`` and the DNS never answered for one of its candidates.
+    Those come after the companies never judged, so a domain whose name servers
+    are down for good cannot take their place in a limited pass.
     """
     freshness = ""
     params: list[Any] = []
-    if not include_resolved:
-        freshness = f" AND NOT EXISTS (SELECT 1 FROM {RESOLUTION_TABLE} r WHERE r.company_id = co.id)"
-    elif resolved_before:
+    if not include_resolved or resolved_before:
         freshness = (
             f" AND NOT EXISTS (SELECT 1 FROM {RESOLUTION_TABLE} r"
-            "  WHERE r.company_id = co.id AND r.resolved_at >= ?)"
+            "  WHERE r.company_id = co.id AND r.resolved_at >= ?"
+            "  AND NOT (r.resolved_at < ? AND EXISTS ("
+            f"   SELECT 1 FROM {CANDIDATE_TABLE} k"
+            f"    WHERE k.company_id = co.id AND {DNS_UNANSWERED})))"
         )
-        params.append(resolved_before)
+        # Without ``include_resolved`` any verdict counts, however old.
+        params += [resolved_before if include_resolved else "", unanswered_before or ""]
     if company_ids:
         chunk = [str(c) for c in company_ids][:900]
         marks = ",".join("?" for _ in chunk)
         freshness += f" AND co.id IN ({marks})"
         params.extend(chunk)
     params.append(max(1, int(limit)))
+    # A refresh is there to judge the old verdicts again, so it keeps no such order.
+    unjudged_first = "" if include_resolved else (
+        f"EXISTS (SELECT 1 FROM {RESOLUTION_TABLE} j WHERE j.company_id = c.id), "
+    )
     return query_all(
         f"""
         SELECT c.id            AS company_id,
@@ -91,7 +126,7 @@ def companies_without_domain(
           ) c
           JOIN vacancy v ON v.company_id = c.id
          GROUP BY c.id
-         ORDER BY vacancy_count DESC, latest_vacancy_at DESC
+         ORDER BY {unjudged_first}vacancy_count DESC, latest_vacancy_at DESC
          LIMIT ?
         """,
         tuple(params),
