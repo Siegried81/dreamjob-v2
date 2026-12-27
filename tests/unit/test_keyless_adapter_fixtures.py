@@ -7,9 +7,11 @@ credentials:
     Workable     POST apply.workable.com/api/v3/accounts/{3e,european-dynamics}/jobs
                  GET  apply.workable.com/api/v1/widget/accounts/3e?details=true
     Teamtailor   GET  bearingpointnetherlands.teamtailor.com/jobs.rss
-    Actiris      GET  www.actiris.brussels/sitemapoffers-nl.xml
-                 GET  www.actiris.brussels/{nl,fr}/.../?reference=...
+    Actiris      GET  www.actiris.brussels/{nl,fr}/.../?reference=...
     Arbeitnow    GET  www.arbeitnow.com/api/job-board-api?page=1
+
+The Actiris search (POST www.actiris.brussels/api/Offer/GetAllOffers) replaced
+the site's sitemap; its answers are built here from the fields it returns.
 
 Nothing here touches the network.  The point of parsing the real shapes offline
 is that a vendor renaming a field fails *here*, loudly, instead of turning a
@@ -30,6 +32,7 @@ from dreamjob.adapters import load_all
 from dreamjob.adapters.ats.teamtailor import TeamtailorAdapter
 from dreamjob.adapters.ats.workable import WorkableAdapter
 from dreamjob.adapters.base import PlanItem, RawRecord, all_adapters, get_adapter
+from dreamjob.adapters.jobboards import actiris
 from dreamjob.adapters.jobboards.actiris import OFFERS_PER_PAGE, ActirisAdapter
 from dreamjob.adapters.jobboards.arbeitnow import ArbeitnowAdapter
 from dreamjob.adapters.vacancy_source import VACANCY_COLUMNS, SourceUnavailable
@@ -37,6 +40,7 @@ from dreamjob.config import get_settings
 from dreamjob.db.connection import query_one
 from dreamjob.db.migrator import migrate
 from dreamjob.egress.client import RobotsDisallowed
+from dreamjob.pipeline import collection
 
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures"
 
@@ -166,13 +170,7 @@ def actiris_record(language: str = "nl") -> RawRecord:
         content=fixture("boards", f"actiris_offer_{language}.html"),
         content_type="text/html",
         raw_document_id="raw-1",
-        meta={
-            "language": language,
-            "reference": urls[language].rsplit("=", 1)[-1],
-            "lastmod": "2026-09-09",
-            "keywords": [],
-            "title_filter": False,
-        },
+        meta={"lastmod": "2026-09-09"},
     )
 
 
@@ -463,25 +461,6 @@ async def test_a_teamtailor_plan_item_reads_every_slug_it_names(db):
 # ---------------------------------------------------------------------------
 
 
-def test_actiris_drops_the_stale_tail_of_the_sitemap_and_orders_newest_first():
-    """The index reaches back to 2023 and is not ordered.
-
-    Taking it as it comes would spend a campaign's whole request budget - one
-    request per offer - on adverts that closed years ago.
-    """
-    sitemap = fixture("boards", "actiris_sitemapoffers_nl.xml")
-    today = datetime(2026, 9, 9, tzinfo=UTC)
-    recent = ActirisAdapter.recent_offers(sitemap, max_age_days=60, today=today)
-    assert [o["reference"] for o in recent] == [
-        "5948560", "5948558", "5948557", "5948556", "5948551",
-    ]
-    everything = ActirisAdapter.recent_offers(sitemap, max_age_days=100_000, today=today)
-    assert len(everything) == 8
-    assert [o["lastmod"] for o in everything] == sorted(
-        (o["lastmod"] for o in everything), reverse=True
-    )
-
-
 def test_actiris_reads_the_employer_off_the_how_to_apply_table():
     """The employer name is the whole point of this source (plan 2.3).
 
@@ -543,57 +522,170 @@ def test_actiris_parses_the_french_half_of_the_site_with_the_same_code():
     assert fr["posted_at"].startswith("2026-09-09")   # "Créé le 09 septembre 2026"
 
 
-async def test_actiris_reads_the_sitemap_once_and_then_one_advert_per_offer(db):
-    load_all()
-    egress = StubEgress(
+def actiris_offer(reference: str, title_fr: str, title_nl: str = "", **over: Any) -> dict:
+    return {
+        "reference": reference, "titreFr": title_fr, "titreNl": title_nl or title_fr,
+        "codePostal": "1050", "communeFr": "Ixelles", "communeNl": "Elsene",
+        "codePays": "BE", "employer": None,
+        "dateModification": f"2026-12-{reference[-2:]}T10:00:00+01:00", **over,
+    }
+
+
+def actiris_egress(*offers: dict, **over: Any) -> StubEgress:
+    return StubEgress(
         pages={
-            "sitemapoffers-nl.xml": fixture("boards", "actiris_sitemapoffers_nl.xml"),
-            "jobadvertentie": fixture("boards", "actiris_offer_nl.html"),
+            "GetAllOffers": json.dumps({"total": len(offers), "offers": list(offers)}),
+            "detail-offre": fixture("boards", "actiris_offer_nl.html"),
+            **over,
         }
     )
-    adapter = get_adapter("board.actiris", egress)
-    records = await adapter.run(
-        PlanItem(
-            "board.actiris",
-            {"language": "nl", "page": 1, "offers_per_page": 3, "max_age_days": 100_000},
-        )
+
+
+async def actiris_references(egress: StubEgress, **query: Any) -> list[str]:
+    """The references of the adverts one page of the plan item reads."""
+    await get_adapter("board.actiris", egress).run(PlanItem("board.actiris", query))
+    return [c.rsplit("=", 1)[-1] for c in egress.calls if "reference=" in c]
+
+
+def test_actiris_drops_the_placeholder_employer():
+    """An offer passed on by another region may name no employer at all."""
+    record = actiris_record("fr")
+    record.content = record.content.replace("TOISON GRILL", "OFFRE D'UNE AUTRE REGION")
+    assert ActirisAdapter().parse(record)[0]["company_name_raw"] is None
+
+
+def test_actiris_prefers_the_place_of_the_search_answer():
+    """The advert page often shows "1000" where the search says "1000 - Bruxelles"."""
+    record = actiris_record("fr")
+    record.meta["place"] = "1000 - Bruxelles"
+    assert ActirisAdapter().parse(record)[0]["location"] == "1000 - Bruxelles"
+
+
+def test_actiris_reads_the_language_off_the_advert_not_the_page():
+    """The French page also carries the adverts that exist in Dutch only."""
+    record = actiris_record("nl")
+    record.url = record.url.replace("/nl/", "/fr/")
+    assert ActirisAdapter().parse(record)[0]["language"] == "nl"
+
+
+async def test_actiris_keeps_the_titles_that_hold_every_word(db):
+    """The search matches any word: "data analyst" also returns every analyst."""
+    load_all()
+    egress = actiris_egress(
+        actiris_offer("100", "Data Analyst H/F/X"),
+        actiris_offer("101", "Financial Analyst H/F/X"),
+        actiris_offer("102", "Data-analist", "Analyst Datawarehouse"),
+        actiris_offer("103", "Data entry H/F/X"),
+        actiris_offer("104", "Analyste m&#233;tier Data"),
     )
-    assert egress.calls[0].endswith("sitemapoffers-nl.xml")
-    assert len(egress.calls) == 4, "one index read plus one advert per offer"
-    assert [c.rsplit("=", 1)[-1] for c in egress.calls[1:]] == ["5948560", "5948558", "5948557"]
-    assert len(records) == 3
-    assert all(r.entity_type == "vacancy" for r in records)
+    assert await actiris_references(egress, keywords=["data analyst"]) == ["104", "102", "100"]
+    search = egress.bodies[0]
+    assert search["offreFilter"]["texte"] == "data analyst"
+    assert search["offreFilter"]["dateDerniereModification"] < datetime.now(UTC).date().isoformat()
+
+
+async def test_actiris_short_words_match_whole_words_only(db):
+    """"AI Engineer" must not keep an aide or a maintenance engineer."""
+    load_all()
+    egress = actiris_egress(
+        actiris_offer("100", "Engineer AI"),
+        actiris_offer("101", "Maintenance Engineer"),
+        actiris_offer("102", "Aide Engineer"),
+        actiris_offer("103", "D&#233;veloppeur C++"),
+    )
+    assert await actiris_references(egress, keywords=["AI Engineer", "developpeur c++"]) == [
+        "103", "100",
+    ]
 
 
 async def test_actiris_page_two_reads_the_next_slice_not_the_same_one(db):
+    """Newest first, and an offer two keywords found is read once."""
     load_all()
-    egress = StubEgress(
-        pages={
-            "sitemapoffers-nl.xml": fixture("boards", "actiris_sitemapoffers_nl.xml"),
-            "jobadvertentie": fixture("boards", "actiris_offer_nl.html"),
-        }
+    offers = [actiris_offer(str(n), "Data Engineer Python") for n in range(110, 115)]
+    query = {"keywords": ["data engineer", "python"], "offers_per_page": 2}
+    assert await actiris_references(actiris_egress(*offers), page=1, **query) == ["114", "113"]
+    assert await actiris_references(actiris_egress(*offers), page=2, **query) == ["112", "111"]
+    assert await actiris_references(actiris_egress(*offers), page=3, **query) == ["110"]
+    assert await actiris_references(actiris_egress(*offers), page=4, **query) == []
+
+
+def test_actiris_page_fits_the_time_one_page_is_given():
+    """Every search and advert of a page waits its turn at the per-domain rate."""
+    requests = actiris.MAX_KEYWORDS + actiris.OFFERS_PER_PAGE
+    assert requests / 0.5 < collection.PAGE_TIMEOUT_SECONDS * 0.8
+
+
+async def test_actiris_nothing_found_is_not_a_failure(db):
+    """No such title in Brussels today is an answer, not a broken parser."""
+    load_all()
+    adapter = get_adapter("board.actiris", actiris_egress())
+    assert await adapter.run(PlanItem("board.actiris", {"keywords": ["zzqqxx"]})) == []
+    assert adapter.fetch_outcome.stated_empty == 1
+
+
+@pytest.mark.parametrize(
+    ("keyword", "title"),
+    [
+        ("Sales & Marketing Manager", "Sales and Marketing Manager"),
+        ("Product Owner - Data", "Product Owner Data H/F/X"),
+        ("UX / UI Designer", "Designer UI/UX"),
+        ("Développeur .NET", "Developpeur .NET"),
+        ("C# Developer", "Developer C#"),
+    ],
+)
+async def test_actiris_signs_between_words_are_not_words(db, keyword, title):
+    load_all()
+    egress = actiris_egress(actiris_offer("100", title), actiris_offer("101", "Kok"))
+    assert await actiris_references(egress, keywords=[keyword]) == ["100"]
+
+
+async def test_actiris_an_undated_offer_comes_last(db):
+    load_all()
+    egress = actiris_egress(
+        actiris_offer("111", "Data Engineer", dateModification=None),
+        actiris_offer("110", "Data Engineer"),
     )
-    adapter = get_adapter("board.actiris", egress)
-    await adapter.run(
-        PlanItem(
-            "board.actiris",
-            {"language": "nl", "page": 2, "offers_per_page": 3, "max_age_days": 100_000},
-        )
-    )
-    assert [c.rsplit("=", 1)[-1] for c in egress.calls[1:]] == ["5948556", "5948551", "4401218"]
+    assert await actiris_references(egress, keywords=["data"]) == ["110", "111"]
+
+
+async def test_actiris_a_failed_search_is_not_an_empty_one(db):
+    """Two keywords, one HTTP 500: the other's empty answer does not speak for both."""
+    load_all()
+
+    class OneSearchFails(StubEgress):
+        async def fetch(self, url, **kwargs):
+            if (kwargs.get("json") or {}).get("offreFilter", {}).get("texte") == "data":
+                raise RuntimeError("HTTP 500")
+            return await super().fetch(url, **kwargs)
+
+    adapter = get_adapter("board.actiris", OneSearchFails(pages=actiris_egress().pages))
+    with pytest.raises(SourceUnavailable):
+        await adapter.run(PlanItem("board.actiris", {"keywords": ["data", "zzz"]}))
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "<html>maintenance</html>", "{}", '{"offers": null}', "[]",
+        '{"offers": [{"reference": "100", "titleFr": "Data Engineer"}]}',
+        '{"offers": [{"ref": "100", "titreFr": "Data Engineer"}]}',
+    ],
+)
+async def test_actiris_an_unreadable_search_fails_the_plan_item(db, body):
+    load_all()
+    adapter = get_adapter("board.actiris", actiris_egress(GetAllOffers=body))
+    with pytest.raises(SourceUnavailable):
+        await adapter.run(PlanItem("board.actiris", {"keywords": ["data"]}))
 
 
 async def test_actiris_adverts_that_all_fail_fail_the_plan_item(db):
-    """FR-185: fifty 404s is a broken source, not a page with nothing on it."""
+    """FR-185: every advert 404 is a broken source, not a page with nothing on it."""
     load_all()
-    egress = StubEgress(
-        pages={"sitemapoffers-nl.xml": fixture("boards", "actiris_sitemapoffers_nl.xml")},
-        default_status=404,
-    )
-    adapter = get_adapter("board.actiris", egress)
+    egress = actiris_egress(actiris_offer("100", "Data Engineer"))
+    del egress.pages["detail-offre"]
     with pytest.raises(SourceUnavailable):
-        await adapter.run(
-            PlanItem("board.actiris", {"language": "nl", "page": 1, "max_age_days": 100_000})
+        await get_adapter("board.actiris", egress).run(
+            PlanItem("board.actiris", {"keywords": ["data"]})
         )
 
 
@@ -603,7 +695,7 @@ async def test_actiris_robots_refusal_reaches_the_worker(db):
     egress = StubEgress(raises=RobotsDisallowed("robots.txt disallows www.actiris.brussels"))
     adapter = get_adapter("board.actiris", egress)
     with pytest.raises(RobotsDisallowed):
-        await adapter.run(PlanItem("board.actiris", {"language": "nl", "page": 1}))
+        await adapter.run(PlanItem("board.actiris", {"page": 1}))
 
 
 # ---------------------------------------------------------------------------

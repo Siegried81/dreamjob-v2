@@ -854,6 +854,7 @@ class TestCollectionSkipGuard:
         # The case that reached a PDF: no literal "<", so the fast path
         # unescaped it - which *produced* the markup - and returned it as text.
         ("escaped html", "&lt;div class=&quot;intro&quot;&gt;&lt;p&gt;Hello &amp;amp; welcome&lt;/p&gt;&lt;/div&gt;"),
+        ("escaped html inside real html", "<p></p>&lt;p&gt;Hello &amp;amp; welcome&lt;/p&gt;"),
         ("doubly escaped", "&amp;lt;p&amp;gt;Hello &amp;amp;amp; welcome&amp;lt;/p&amp;gt;"),
     ],
 )
@@ -870,6 +871,11 @@ def test_html_to_text_never_returns_markup(name: str, markup: str) -> None:
     assert "<" not in text, f"{name}: markup survived into the flattened text"
     assert "&nbsp;" not in text and "&amp;" not in text, f"{name}: entities survived"
     assert "Hello & welcome" in text, f"{name}: the words did not survive"
+
+
+def test_removing_leftover_tags_keeps_the_generics_an_advert_names() -> None:
+    text = html_to_text("<p></p>&lt;p class='x'&gt;Rust: Vec&amp;lt;T&amp;gt; &lt;b&gt;daily&lt;/b&gt;&lt;/p&gt;")
+    assert text == "Rust: Vec<T> daily"
 
 
 def test_html_to_text_breaks_on_blocks_but_not_on_emphasis() -> None:

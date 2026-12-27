@@ -32,7 +32,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from dreamjob.adapters.vacancy_source import sole_country
+from dreamjob.adapters.vacancy_source import place_in_text, sole_country
 from dreamjob.db.connection import from_json, query_all
 from dreamjob.db.repositories import campaigns as campaign_repo
 from dreamjob.db.repositories import opportunities as repo
@@ -330,7 +330,7 @@ def normalise_vacancy(
         # at a firm that mostly hires in Belgium is not a Belgian one.
         "country": (
             vacancy.get("country")
-            or sole_country(vacancy.get("location"))
+            or sole_country(vacancy.get("location") or place_in_text(head))
             or (company or {}).get("country")
             or None
         ),

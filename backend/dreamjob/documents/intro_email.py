@@ -31,6 +31,7 @@ from typing import Any
 
 from dreamjob.documents import internship
 from dreamjob.documents._llm import complete_json
+from dreamjob.documents.cv_generator import _clip
 from dreamjob.documents.pdf_builder import normalise_language
 from dreamjob.documents.templates import CvDocument
 from dreamjob.llm.client import BudgetExhausted, LLMClient, LLMError
@@ -376,7 +377,10 @@ def _fallback_body(
     if standing:
         paragraphs.append(standing_line[lang])
     if cv.summary:
-        paragraphs.append(cv.summary.split("\n")[0][:400])
+        # A summary read from a PDF keeps the line breaks of the page, so only a
+        # blank line ends its first paragraph, or a bullet, which is no sentence.
+        first = re.split(r"\n\s*\n|\n\s*[-*•▪–]\s", cv.summary.strip())[0]
+        paragraphs.append(_clip(" ".join(first.split()), 400))
     elif skills:
         paragraphs.append(value_line[lang])
     paragraphs.append(ask_line[lang])

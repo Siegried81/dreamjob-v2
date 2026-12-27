@@ -164,14 +164,18 @@ def test_the_database_refuses_a_second_row_for_one_key(db):
     ("adapter_key", "change", "rows"),
     [
         ("alert.linkedin", {}, 1),
-        ("alert.linkedin", {"title": "Office Manager"}, 2),
-        ("alert.linkedin", {"location": "Antwerpen"}, 2),
+        ("alert.linkedin", {"title": "Office Manager"}, 1),
+        ("alert.linkedin", {"location": "Antwerpen"}, 1),
         ("alert.linkedin", {"source_url": "https://example.com/jobs/2"}, 2),
         ("alert.linkedin", {"location": None}, 1),
-        ("ats.workday", {}, 2),
+        ("ats.workday", {}, 1),
+        ("ats.workday", {"title": "Data Platform Engineer"}, 1),
+        ("board.eures", {"location": "Antwerpen"}, 1),
+        ("ats.workday", {"company_name_raw": "Borealis Foods NV"}, 2),
+        ("careers_page", {"title": "Office Manager"}, 2),
     ],
 )
-def test_an_alert_repeated_three_weeks_later_is_the_same_posting(db, adapter_key, change, rows):
+def test_a_posting_seen_again_three_weeks_later_is_the_same_one(db, adapter_key, change, rows):
     """The repeat carries the new e-mail's date, so its key differs, and the
     first row is past the freshness cutoff of the fuzzy comparison."""
     # A repeat with no place comes from a card that never had one.
@@ -185,6 +189,58 @@ def test_an_alert_repeated_three_weeks_later_is_the_same_posting(db, adapter_key
 
     assert len(_vacancies()) == rows
     assert second is not None and (second.entity_id == first.entity_id) is (rows == 1)
+
+
+def test_an_edited_posting_takes_its_new_title_and_place(db):
+    first = _write({**POSTING, "country": "BE"}, "ats.workday")
+    _write({**POSTING, "title": "Office Manager", "location": "Warszawa"}, "ats.workday")
+
+    row = query_one("SELECT * FROM vacancy WHERE id = ?", (first.entity_id,))
+    assert (row["title"], row["location"], row["country"]) == ("Office Manager", "Warszawa", None)
+    assert row["dedup_key"] == dedup.vacancy_dedup_key(
+        row["title"], row["company_name_raw"], row["location"], row["posted_at"])
+
+
+def test_an_older_alert_does_not_undo_a_newer_one(db):
+    """Gmail lists the newest mail first, so the older alert is written last."""
+    newer = {**POSTING, "title": "Lead Data Engineer", "location": "Warszawa",
+             "posted_at": "2026-10-09"}
+    first = _write(newer, "alert.linkedin")
+    _write({**POSTING, "title": "Office Manager", "country": "BE"}, "alert.linkedin")
+
+    row = query_one("SELECT * FROM vacancy WHERE id = ?", (first.entity_id,))
+    assert len(_vacancies()) == 1
+    assert (row["title"], row["location"], row["country"], row["posted_at"]) == (
+        "Lead Data Engineer", "Warszawa", None, "2026-10-09")
+
+
+def test_a_new_job_listed_before_a_stored_one_does_not_take_its_row(db):
+    stored = _write(POSTING, "ats.workday")
+    writer = knowledge_base.KnowledgeBaseWriter(adapter_key="ats.workday")
+    writer.write_many([
+        {"entity_type": "vacancy", "data": {**POSTING, "title": title}, "confidence": 0.8}
+        for title in ("Welder", "Data Engineer")
+    ])
+    assert {r["title"]: r["id"] == stored.entity_id for r in _vacancies()} == {
+        "Data Engineer": True, "Welder": False}
+
+
+def test_a_page_read_by_the_generic_board_is_not_one_posting(db):
+    _write(POSTING, "board.generic")
+    _write({**POSTING, "title": "Welder"}, "board.generic")
+    assert len(_vacancies()) == 2
+
+
+def test_two_jobs_a_board_lists_under_one_address_stay_two(db):
+    """In one collection, then in the next one where a third job joins them."""
+    jobs = [{**POSTING, "title": t} for t in ("Data Engineer", "Office Manager")]
+    writer = knowledge_base.KnowledgeBaseWriter(adapter_key="ats.workday")
+    for job in jobs:
+        writer.write({"entity_type": "vacancy", "data": job, "confidence": 0.8})
+    assert len(_vacancies()) == 2
+
+    _write({**POSTING, "title": "Welder"}, "ats.workday")
+    assert sorted(r["title"] for r in _vacancies()) == ["Data Engineer", "Office Manager", "Welder"]
 
 
 # ---------------------------------------------------------------------------

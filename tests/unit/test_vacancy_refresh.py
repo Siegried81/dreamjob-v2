@@ -310,6 +310,27 @@ def test_a_new_posting_reaches_every_follower_and_is_announced_once(monkeypatch)
         assert len(repo.list_notifications(campaign["seeker_id"], kind="new_vacancy")) == 1
 
 
+def test_an_edited_posting_is_offered_again_without_counting_as_new(monkeypatch) -> None:
+    from dreamjob.db.connection import query_one, write_tx
+
+    campaign = seed_campaign("ann@example.test")
+    company = seed_company("Northwind")
+    follow(campaign, company)
+    stored = insert_vacancy(company, "Warehouse Lead", "2026-10-01T00:00:00+00:00")
+    with write_tx() as conn:
+        conn.execute(
+            "UPDATE vacancy SET location = 'Warszawa', country = 'PL', "
+            "source_adapter = 'ats.greenhouse', source_url = ? WHERE id = ?",
+            ("https://boards.example/northwind/analytics-engineer", stored),
+        )
+
+    report = refresh(monkeypatch, FakeBoards({company: ["Analytics Engineer"]}))
+
+    assert report["new_vacancies"] == 0 and report["opportunities_added"] == 1
+    row = query_one("SELECT title, country FROM vacancy WHERE id = ?", (stored,))
+    assert (row["title"], row["country"]) == ("Analytics Engineer", "BE")
+
+
 def test_a_failing_board_does_not_stop_the_next(monkeypatch) -> None:
     from dreamjob.db.repositories import pipeline_cards as repo
 

@@ -342,7 +342,7 @@ def _generate(
         values = {}
     directory = package_dir(job_seeker_id, row_id)
 
-    llm, llm_reason = (None, "Model use switched off for this run")
+    llm, llm_reason = (None, "Model use switched off for this run.")
     if options.use_llm:
         llm, llm_reason = llm_for(job_seeker_id, (inputs.get("campaign") or {}).get("id"))
     if llm_reason:

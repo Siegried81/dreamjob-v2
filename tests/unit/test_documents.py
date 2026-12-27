@@ -1054,6 +1054,54 @@ def test_a_german_name_the_free_text_check_accepts_does_not_escalate() -> None:
     assert unsupported_tokens(text, facts, allow={"Head of Growth"}, language="de") == []
 
 
+@pytest.mark.parametrize(
+    ("answer", "claims", "complaint"),
+    [
+        ({}, [], "no readable list"),
+        ({"issues": [{"quote": "Led 45 people"}]}, [], "no readable list"),
+        ({"unsupported": "none"}, [], "no readable list"),
+        ({"unsupported": []}, [], None),
+        ({"unsupported": None}, [], "no readable list"),
+        ({"unsupported": [{"quote": "Led 45 people", "why": ["x"]}]}, ["Led 45 people"], None),
+        ({"unsupported": ["Led 45 people"]}, [], "1 of 1"),
+        (
+            {"unsupported": [{"quote": "Led 45 people", "severity": "HUGE", "why": None}, {"why": "?"}]},
+            ["Led 45 people"],
+            "1 of 2",
+        ),
+    ],
+)
+def test_a_judge_answer_that_cannot_be_read_is_not_an_all_clear(answer, claims, complaint) -> None:
+    from dreamjob.documents.consistency import judge, profile_facts
+
+    class Answers:
+        def complete_json(self, *args: object, **kwargs: object) -> object:
+            return answer
+
+    findings, error = judge("Led 45 people.", profile_facts(_inputs(seed())), Answers())
+
+    assert [f.claim for f in findings] == claims
+    assert error is None if complaint is None else complaint in error
+
+
+@pytest.mark.parametrize(
+    ("text", "figures"),
+    [
+        ("Lowered p95 latency on S3 and EC2 for B2B clients", set()),
+        ("Python3.11, p99.9, OAuth2.0, v2.5", set()),
+        ("SEK450.000, eur45.000, AED500, x10", {"450000", "45000", "500", "10"}),
+        ("RS232, PHP8", set()),
+        ("La couverture passe de 23 % à 95 %", {"23", "95"}),
+        ("EUR45.000 budget, €30 per dag, 25.000 Entwickler", {"45000", "30", "25000"}),
+        ("10x sneller, 40+ Kunden, 24/7", {"10", "40", "24", "7"}),
+    ],
+)
+def test_a_number_inside_a_technical_name_is_not_a_figure(text: str, figures: set[str]) -> None:
+    from dreamjob.documents.consistency import digits
+
+    assert digits(text) == figures
+
+
 def test_the_judge_tolerates_a_bare_json_array() -> None:
     """complete_json returns whatever parsed; a list must degrade, not raise."""
     from dreamjob.documents.consistency import judge, profile_facts
@@ -1422,16 +1470,26 @@ def test_ids_and_timestamps_lend_no_figures() -> None:
     assert {"3", "12", "2027", "2026"} <= figures
 
 
-def test_a_reference_that_looks_hex_still_lends_its_figures() -> None:
+def test_a_letter_may_quote_a_reference_that_looks_hex() -> None:
     """Only the id shapes the app writes are dropped, not every string of hex letters.
 
     A Belgian IBAN with its spaces removed, ``BE68539007547034``, is all hex
     characters; a letter quoting it must not be reported as inventing it.
     """
-    from dreamjob.documents.consistency import opening_figures
+    from dreamjob.documents.consistency import (
+        check_free_text,
+        opening_figures,
+        profile_facts,
+        text_of,
+    )
 
-    figures = opening_figures({"iban": "BE68539007547034", "ref": "DE89370400440532013000"})
-    assert {"68539007547034", "89370400440532013000"} <= figures, figures
+    opening = {"iban": "BE68539007547034", "ref": "DE89370400440532013000"}
+    assert all(value in text_of(opening) for value in opening.values())
+    findings, _ = check_free_text(
+        [("email", f"The references are {opening['iban']} and {opening['ref']}.")],
+        profile_facts(_inputs(seed())), allow_figures=opening_figures(opening),
+    )
+    assert not [f for f in findings if f.kind == "figure"], findings
 
 
 @pytest.mark.parametrize("language", ["en", "nl", "fr", "de"])
@@ -1870,3 +1928,25 @@ def test_a_non_breaking_hyphen_prints_as_a_hyphen() -> None:
     from dreamjob.documents.pdf_builder import escape
 
     assert escape("real\u2011time") == "real-time"
+
+
+@pytest.mark.parametrize(
+    ("summary", "expected"),
+    [
+        ("Ten years in the Benelux tech\nscene, mostly Go.\n\nHobby: chess.",
+         "Ten years in the Benelux tech scene, mostly Go."),
+        ("One whole sentence. " + "Word " * 100, "One whole sentence."),
+        ("I build back ends.\n- Built APIs\n- Led a team", "I build back ends."),
+        ("- Built APIs\n- Led a team", "- Built APIs"),
+    ],
+)
+def test_the_plain_email_quotes_the_first_paragraph_of_the_summary(
+    summary: str, expected: str
+) -> None:
+    """A LinkedIn PDF wraps its lines; a wrap is not the end of a paragraph."""
+    from dreamjob.documents.intro_email import _fallback_body
+    from dreamjob.documents.templates import CvDocument
+
+    inputs = {"opportunity": {"title": "Engineer"}, "company": {"name": "Zenith"}}
+    body = _fallback_body(inputs, CvDocument(summary=summary), "en", speculative=False)
+    assert body.split("\n\n")[1] == expected

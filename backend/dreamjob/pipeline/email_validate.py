@@ -190,15 +190,31 @@ class MXResult:
     hosts: list[str] = field(default_factory=list)
     error: str | None = None
     from_cache: bool = False
+    #: The DNS did not answer, so ``has_mx=False`` says nothing about the domain.
+    inconclusive: bool = False
+
+    @property
+    def refusal(self) -> str:
+        """The probe outcome to record when there is no mail exchanger.
+
+        ``unreachable`` is asked again within days; ``no_mx`` is a fact about
+        the domain and is kept for a month.
+        """
+        return "unreachable" if self.inconclusive else "no_mx"
 
 
 def _resolve_mx(domain: str, timeout: float = 5.0) -> MXResult:
-    """One MX lookup, falling back to A/AAAA as RFC 5321 section 5.1 allows."""
+    """One MX lookup, falling back to A/AAAA as RFC 5321 section 5.1 allows.
+
+    A resolver that times out or fails is not a domain without mail: only
+    ``NXDOMAIN``, or an answer to both questions, settles it.
+    """
     try:
         import dns.resolver  # noqa: PLC0415 - optional at import time
     except ImportError:  # pragma: no cover - dnspython is a declared dependency
         return MXResult(has_mx=False, error="dnspython is not installed")
 
+    no_answer = (dns.resolver.LifetimeTimeout, dns.resolver.NoNameservers)
     resolver = dns.resolver.Resolver()
     resolver.timeout = timeout
     resolver.lifetime = timeout
@@ -214,15 +230,24 @@ def _resolve_mx(domain: str, timeout: float = 5.0) -> MXResult:
         return MXResult(has_mx=False, error="null MX")
     except Exception as exc:  # noqa: BLE001 - every DNS failure mode is one answer
         mx_error = type(exc).__name__
+        mx_unanswered = isinstance(exc, no_answer)
     try:
         resolver.resolve(domain, "A")
         return MXResult(has_mx=True, hosts=[domain], error=f"no MX ({mx_error}); A record used")
     except Exception as exc:  # noqa: BLE001
-        return MXResult(has_mx=False, error=f"{mx_error}/{type(exc).__name__}")
+        return MXResult(
+            has_mx=False,
+            error=f"{mx_error}/{type(exc).__name__}",
+            inconclusive=not isinstance(exc, dns.resolver.NXDOMAIN)
+            and (mx_unanswered or isinstance(exc, no_answer)),
+        )
 
 
 def mx_for(domain: str, *, max_age_days: int = 7, force: bool = False) -> MXResult:
-    """MX hosts for a domain, cached in ``email_domain_state`` (FR-305)."""
+    """MX hosts for a domain, cached in ``email_domain_state`` (FR-305).
+
+    A lookup the DNS did not answer is not cached, so the next caller asks again.
+    """
     domain = (domain or "").lower()
     if not domain:
         return MXResult(has_mx=False, error="no domain")
@@ -237,6 +262,8 @@ def mx_for(domain: str, *, max_age_days: int = 7, force: bool = False) -> MXResu
             )
 
     result = _resolve_mx(domain)
+    if result.inconclusive:
+        return result
     repo.save_domain_state(
         domain,
         {
@@ -507,6 +534,9 @@ def validate(
 
     mx = mx_for(domain, force=force)
     detail["mx"] = {"ok": mx.has_mx, "hosts": mx.hosts[:3], "note": mx.error}
+    if mx.inconclusive:
+        detail["reason"] = "the DNS did not answer for this domain"
+        return _finish(address, RISKY if role else UNKNOWN, detail, contact_id)
     if not mx.has_mx:
         detail["reason"] = "domain cannot receive mail"
         return _finish(address, INVALID, detail, contact_id)

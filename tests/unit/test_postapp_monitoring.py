@@ -993,7 +993,11 @@ def test_a_raising_task_does_not_stop_the_scheduler_loop() -> None:
         )
         loop.start()
         try:
-            await asyncio.sleep(0.3)
+            # Up to 10 s, for a machine too busy to tick twice in a fixed wait.
+            for _ in range(200):
+                if loop.runs >= 2:
+                    break
+                await asyncio.sleep(0.05)
             assert loop.running, "the scheduler loop died with its task"
             assert loop.runs >= 2, "the scheduler stopped ticking after the failure"
         finally:

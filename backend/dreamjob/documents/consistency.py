@@ -40,7 +40,9 @@ import logging
 import re
 import unicodedata
 from dataclasses import asdict, dataclass, field
-from typing import Any
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from dreamjob.db.connection import utcnow
 from dreamjob.documents._llm import complete_json
@@ -78,6 +80,14 @@ _PARTICLES = _NAME_PARTICLES | {
 _YEAR_RE = re.compile(r"\b(19|20)\d{2}\b")
 #: A figure with European or Anglo grouping: 45 000, 1.200,50, 30.
 _NUMBER_RE = re.compile(r"\d+(?:[ .,]\d{3})*(?:[.,]\d+)?")
+#: A word with digits after its letters (p95, S3, B2B, Python3.11) is a name, not
+#: a figure: read as one, "p95 latency" in a profile would support an invented
+#: "95 %".  A currency code or a multiplier (EUR45, x10) does state a figure.
+_NAME_WITH_DIGITS_RE = re.compile(
+    r"(?<![^\W_])(?!(?:eur|usd|gbp|chf|sek|dkk|nok|pln|czk|huf|ron|bgn|try|cad|aud|jpy|cny|inr"
+    r"|sgd|hkd|nzd|aed|sar|qar|ils|zar|mad|brl|mxn|krw|uah|rsd|x)\d)[^\W\d_]+\d\w*(?:[.,]\d+)*",
+    re.IGNORECASE,
+)
 _EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+")
 #: A bare host is only a host if its last label looks like a top-level domain.
 #: Without that, internal provenance references - "company.values_culture",
@@ -234,7 +244,7 @@ def fold_org(name: Any) -> str:
 def digits(text: Any) -> set[str]:
     """Numeric tokens with thousands separators removed: ``"1.200"`` -> ``"1200"``."""
     out: set[str] = set()
-    for match in _NUMBER_RE.finditer(str(text or "")):
+    for match in _NUMBER_RE.finditer(_NAME_WITH_DIGITS_RE.sub(" ", str(text or ""))):
         token = re.sub(r"[.,\s]", "", match.group(0))
         if token:
             out.add(token.lstrip("0") or "0")
@@ -952,6 +962,33 @@ JUDGE_SCHEMA = (
 JUDGE_LIMIT = 12_000
 
 
+class JudgeClaim(BaseModel):
+    """One claim the judge doubts.  Only the quote is needed to check it."""
+
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    quote: str = Field(min_length=1)
+    why: Any = None
+    severity: Literal["high", "medium", "low"] = "medium"
+
+    @field_validator("severity", mode="before")
+    @classmethod
+    def _known_severity(cls, value: Any) -> str:
+        """An unknown word is read as medium: the quote is still worth showing."""
+        word = str(value or "").lower()
+        return word if word in _SEVERITY else "medium"
+
+
+class JudgeAnswer(BaseModel):
+    """The judge's answer.  The list is required: without it nothing was judged.
+
+    Its items are validated one by one, so an unreadable claim does not take the
+    readable ones with it.
+    """
+
+    unsupported: list[Any]
+
+
 def quoted_in(quote: str, text: str) -> bool:
     """Whether a judge's quote is really in ``text``, "..." standing for a cut."""
     pieces = [p for p in map(fold, re.split(r"\.{3}|…", quote)) if p]
@@ -1011,16 +1048,21 @@ def judge(
 
     findings: list[Finding] = []
     shown = f" {fold(facts.source)} "
-    # A model can answer with a bare JSON array; ``complete_json`` returns
-    # whatever parsed, and ``.get`` on a list raised an uncaught AttributeError
-    # that aborted the whole package instead of degrading.
-    if not isinstance(response, dict):
-        log.info("Consistency judge returned %s, not an object", type(response).__name__)
-        return [], "judge did not return an object"
-    for item in response.get("unsupported") or []:
-        if not isinstance(item, dict):
+    # ``complete_json`` returns whatever parsed: a bare array, an empty object,
+    # the claims under another key.  None of those says the document is clean.
+    try:
+        items = JudgeAnswer.model_validate(response).unsupported
+    except ValidationError:
+        log.info("Consistency judge answered without a list of claims")
+        return [], "the judge gave no readable list of claims"
+    unreadable = 0
+    for item in items:
+        try:
+            claim = JudgeClaim.model_validate(item)
+        except ValidationError:
+            unreadable += 1
             continue
-        quote = str(item.get("quote") or "").strip()
+        quote = claim.quote
         # A misquote ("LangChain" for the "LangGraph" that was written) would fail
         # the package on a name the document never used.
         if not quoted_in(quote, document_text):
@@ -1029,9 +1071,6 @@ def judge(
         # judge saw it: the composite repeating a claim does not support it.
         if f" {fold(quote)} " in shown:
             continue
-        severity = str(item.get("severity") or "medium").lower()
-        if severity not in {"high", "medium", "low"}:
-            severity = "medium"
         # A judge finding fails the document only where a figure or a name in
         # the quoted claim is itself absent from the profile - which is a
         # deterministic test.  Everything else it reports is advisory, so a
@@ -1042,8 +1081,8 @@ def judge(
         # _SEVERITY is ordered most-severe-first (high=0), so capping at medium
         # is ``max``: ``min`` would keep a bare judge "high" as high, letting the
         # model fail a package on its own - exactly what the rule above forbids.
-        severity = "high" if unsupported else max(severity, "medium", key=_SEVERITY.get)
-        detail = str(item.get("why") or "The profile does not support this claim.")[:500]
+        severity = "high" if unsupported else max(claim.severity, "medium", key=_SEVERITY.get)
+        detail = str(claim.why or "The profile does not support this claim.")[:500]
         if unsupported:
             detail = f"{detail} Not in the profile: {', '.join(unsupported[:5])}."
         findings.append(
@@ -1051,9 +1090,12 @@ def judge(
             # doubts is still in the document.
             Finding("judge", part, quote, severity, detail, signal="llm_judge")
         )
+    problems = []
+    if unreadable:
+        problems.append(f"{unreadable} of {len(items)} claims could not be read")
     if len(document_text) > JUDGE_LIMIT:
-        return findings, f"only the first {JUDGE_LIMIT:,} characters were read"
-    return findings, None
+        problems.append(f"only the first {JUDGE_LIMIT:,} characters were read")
+    return findings, ", ".join(problems) or None
 
 
 _SEVERITY = {"high": 0, "medium": 1, "low": 2}

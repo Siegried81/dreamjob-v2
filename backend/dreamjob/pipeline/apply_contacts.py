@@ -415,14 +415,22 @@ def company_named_on_page(
     return decision.confirmed, decision.reason
 
 
-def _probe_is_fresh(row: dict[str, Any] | None) -> bool:
+def probe_is_fresh(row: dict[str, Any] | None) -> bool:
+    """Whether a stored probe still answers for its domain.
+
+    A ``no_mx`` whose evidence is a silent DNS is only as good as an
+    ``unreachable``: rows written before the two were told apart say so.
+    """
     if not row:
         return False
-    age = _age_days(row.get("last_probed_at"))
-    window = UNREACHABLE_RETRY_DAYS if row.get("outcome") == "unreachable" else (
-        DOMAIN_PROBE_MAX_AGE_DAYS
+    evidence = str(row.get("evidence") or "")
+    silent = row.get("outcome") == "unreachable" or (
+        row.get("outcome") == "no_mx"
+        and ("LifetimeTimeout" in evidence or "NoNameservers" in evidence)
+        and not evidence.endswith("/NXDOMAIN")
     )
-    return age < window
+    window = UNREACHABLE_RETRY_DAYS if silent else DOMAIN_PROBE_MAX_AGE_DAYS
+    return _age_days(row.get("last_probed_at")) < window
 
 
 def _age_days(timestamp: str | None) -> float:
@@ -458,14 +466,14 @@ async def confirm_domain(
         return DomainVerdict("", "rejected", "not an employer domain")
 
     cached = await asyncio.to_thread(repo.domain_probe, domain)
-    if cached and not force and _probe_is_fresh(cached):
+    if cached and not force and probe_is_fresh(cached):
         return DomainVerdict(
             domain, cached["outcome"], cached.get("evidence") or "", from_cache=True
         )
 
     mx = await asyncio.to_thread(validation.mx_for, domain)
     if not mx.has_mx:
-        verdict = DomainVerdict(domain, "no_mx", mx.error or "no mail exchanger")
+        verdict = DomainVerdict(domain, mx.refusal, mx.error or "no mail exchanger")
         await asyncio.to_thread(
             repo.record_domain_probe, domain, verdict.outcome,
             company_id=company_id, evidence=verdict.evidence,
@@ -648,9 +656,12 @@ async def derived_domain(
             "no domain on the company record, and the domain ladder has not judged "
             "this company"
         )
-    if verdict is not None and _age_days(verdict.get("resolved_at")) < (
-        domains.RESOLUTION_MAX_AGE_DAYS
-    ):
+    # A refusal given while the DNS was silent is asked again sooner.
+    max_age = domains.RESOLUTION_MAX_AGE_DAYS
+    if verdict is not None and derive and verdict.get("status") != "resolved":
+        if await asyncio.to_thread(domain_repo.dns_unanswered, company_id):
+            max_age = UNREACHABLE_RETRY_DAYS
+    if verdict is not None and _age_days(verdict.get("resolved_at")) < max_age:
         stored = usable_employer_domain(verdict.get("domain"))
         if verdict.get("status") == "resolved" and stored:
             return stored, str(verdict.get("source") or SOURCE_DERIVED), str(

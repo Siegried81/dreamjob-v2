@@ -187,20 +187,21 @@ _BUDGET_ERROR_CODE = "json_validate_failed"
 #: The ceiling when a call that ran out of budget is retried with a larger one.
 _BUDGET_RETRY_MAX_TOKENS = 8192
 #: The longest wait honoured when every key is rate limited.  Groq's per-minute
-#: windows ask for 30 to 40 s; the old fixed backoff (2 s, then 4 s) retried
-#: well inside the window and turned each 429 into a failed call.
+#: windows ask for 30 to 40 s, longer than the fixed backoff (2 s, then 4 s).
+#: A longer request means a spent daily quota: no retry of this call can
+#: succeed, so it fails (or goes to the fallback endpoint) at once.
 _RATE_LIMIT_WAIT_MAX = 60.0
 #: Groq's free-tier tokens-per-minute ceiling, which a single request (prompt
 #: plus ``max_tokens``) must fit under or be refused with a 413.
 GROQ_FREE_TIER_TPM = 8_000
-_TRY_AGAIN_RE = re.compile(r"try again in (?:(\d+)m)?([\d.]+)(ms|s)\b", re.IGNORECASE)
+_TRY_AGAIN_RE = re.compile(r"try again in (?:(\d+)h)?(?:(\d+)m)?([\d.]+)(ms|s)\b", re.IGNORECASE)
 
 
 def retry_after_seconds(resp: Any) -> float | None:
     """How long a 429 asks the caller to wait, from the header or Groq's message.
 
     ``retry-after`` is read first (seconds); Groq also writes "Please try again
-    in 33.78s" (or "1m2.5s", or "450ms") into the error message, which is used
+    in 33.78s" (or "2h3m4s", or "450ms") into the error message, which is used
     when the header is missing.  ``None`` when neither says.
     """
     headers = getattr(resp, "headers", None) or {}
@@ -213,9 +214,9 @@ def retry_after_seconds(resp: Any) -> float | None:
     match = _TRY_AGAIN_RE.search(str(getattr(resp, "text", "") or ""))
     if not match:
         return None
-    minutes, amount, unit = match.groups()
+    hours, minutes, amount, unit = match.groups()
     seconds = float(amount) / (1000.0 if unit.lower() == "ms" else 1.0)
-    return seconds + 60.0 * int(minutes or 0)
+    return seconds + 60.0 * int(minutes or 0) + 3600.0 * int(hours or 0)
 
 
 def error_detail(resp: Any) -> str:
@@ -880,6 +881,7 @@ class LLMClient:
                         if provider == "local"
                         else self.timeout
                     )
+                    refused: list[float] = []  # the wait each rate-limited key asked for
                     with httpx.Client(timeout=timeout) as client:
                         for key in keys:
                             resp = client.post(
@@ -892,6 +894,8 @@ class LLMClient:
                             )
                             if resp.status_code not in _KEY_SPECIFIC_STATUSES:
                                 break
+                            if resp.status_code == 429:
+                                refused.append(retry_after_seconds(resp) or 0.0)
                         if (
                             resp.status_code == 400
                             and not budget_retried
@@ -915,6 +919,8 @@ class LLMClient:
                                 },
                                 json=payload,
                             )
+                            if resp.status_code == 429:
+                                refused.append(retry_after_seconds(resp) or 0.0)
                     if resp.status_code == 413:
                         # The same request is refused the same way every time,
                         # so it is neither retried nor sent with another key.
@@ -923,13 +929,23 @@ class LLMClient:
                             f"Request too large for {model} at {base_url} (HTTP 413)"
                         )
                         break
+                    # Every key was refused: the one that frees up first decides.
+                    # The doubled try above can be refused before the last key was
+                    # called: then the short backoff is enough, a key is still free.
+                    all_tried = resp.status_code == 429 and key == keys[-1]
+                    asked = min(refused, default=0.0) if all_tried else 0.0
+                    if asked > _RATE_LIMIT_WAIT_MAX:
+                        last_detail = error_detail(resp)
+                        last_error = LLMError(
+                            f"Rate limited for another {asked:.0f}s for {model} at {base_url} "
+                            "(HTTP 429), not retried"
+                        )
+                        break
                     if resp.status_code in (429, 500, 502, 503, 504) and attempt < retries:
                         wait = 2 ** attempt * 2
                         if resp.status_code == 429:
-                            # Every key was refused: wait for the window the
-                            # provider names, not just the short backoff.
-                            asked = retry_after_seconds(resp) or 0.0
-                            wait = min(max(wait, asked), _RATE_LIMIT_WAIT_MAX)
+                            # The window the provider names, not just the short backoff.
+                            wait = max(wait, asked)
                             log.info(
                                 "LLM task %r rate limited on every key at %s; waiting %.1fs",
                                 task, base_url, wait,

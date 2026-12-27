@@ -189,10 +189,9 @@ address, so sending as Gmail goes through the Gmail connection.
 
 ## 2026-11-20: third-party XML goes through defusedxml
 
-Personio, Teamtailor, the Actiris sitemap and RSS are parsed by
-`pipeline/safe_xml.py`, which refuses entity declarations (billion laughs,
-external entities) and reports them as the `ParseError` the adapters already
-handle.
+Personio, Teamtailor and RSS are parsed by `pipeline/safe_xml.py`, which refuses
+entity declarations (billion laughs, external entities) and reports them as the
+`ParseError` the adapters already handle.
 
 ## 2026-11-22: the employer-kind helpers are wired
 
@@ -455,8 +454,7 @@ read rows collected in the last 7 days (the freshness policy). On the installed
 database, 250 of the 251 repeats it would have matched came back after that, 21
 days in the median, and each became a new vacancy and a new opportunity. For
 `alert.*` sources the writer now also compares with the rows stored under the
-same URL at any age; title and location still have to match. ATS sources keep
-the old rule, because some list different jobs under one URL.
+same URL at any age. The matching rule itself is the one of 2026-12-26, below.
 
 A late repeat is still offered to the live campaigns, so one started since the
 first alert gets it. It no longer counts in `new_vacancies`.
@@ -504,8 +502,8 @@ hires in Belgium is French. The town list gained the Brussels municipalities and
 the Belgian towns seen in stored adverts, in French and Dutch. A location of
 "EU" no longer counts as a country, and "UK" is stored as `GB`. A French
 compound name is no longer read as the Belgian town it starts with
-(Mons-en-Barœul, Saint-Gilles-Croix-de-Vie); "Saint-Gilles" alone is read as
-the Brussels one.
+(Mons-en-Barœul, Saint-Gilles-Croix-de-Vie). "Saint-Gilles" alone was read as
+the Brussels one until the 26/12 entry on places.
 
 ## 2026-12-25: the company cap counts the companies visited
 
@@ -719,3 +717,154 @@ the message "failed" with the reason. It does the same when the contact's addres
 has changed since, because the limits were checked for the old one. A package
 being written stays queued. Follow-ups skip the content checks: their
 application has already gone out.
+
+## 2026-12-26: the consistency check is measured, and an unreadable judge is not a pass
+
+`scripts/eval_consistency.py` scores the check on 60 labelled sentences in the
+four document languages. Results and limits are in `docs/Consistency_Results.md`.
+Building it showed two defects, and both fixes change what the check reports:
+
+- The judge's answer is now validated with pydantic. An answer without the list
+  of claims (`{}`, or the claims under another key) used to count as "read
+  everything, found nothing". It is now an error, so the report says the judge
+  did not run. A single unreadable claim is counted in the error and the readable
+  ones are kept. Only this task is validated this way; the other callers of
+  `complete_json` keep their own checks.
+- Digits glued to a letter before them (`p95`, `S3`, `B2B`) are no longer
+  figures, except after a currency code or an x (`EUR45`, `x10`). "p95
+  latency" in a profile used to vouch for an invented "95 %", and "B2B" in an
+  e-mail could be blocked as an invented 2. A capitalised one is still checked as a name.
+
+## 2026-12-26: a spent daily quota is not waited for
+
+Groq's free tier allows 100 requests a day on `openai/gpt-oss-120b`. Once they
+are used, each `429` asks for several minutes or more, and the client waited its
+60 s cap, tried again, waited again, and failed: about two minutes lost per call.
+The 60 s limit is now the longest wait accepted instead of a cap. When the key
+that frees up first asks for more, the call fails at once, or goes to the
+fallback endpoint if one is set. That endpoint is paid, and it already got these
+calls, two minutes later. Per-minute waits (30 to 40 s) are unchanged.
+
+## 2026-12-26: Actiris is read through its search
+
+The sitemaps `board.actiris` read now answer 404, so it returned nothing. It
+uses the search behind the site's own offer page, then the advert pages as
+before.
+
+An Actiris row means something else now. The search also carries the offers other
+regions pass on, so it covers all of Belgium. Only offers whose French or Dutch
+title holds every word of a keyword are kept, over 60 days, newest first. The
+site matches any of the words: of 195 answers for "data analyst", 17 had both. A
+word is matched from its start, so "data" finds "Datawarehouse", and a word of
+three letters or fewer has to be a whole word. That is also the limit: a
+compound like "Masterdata" is missed.
+
+One request reads up to 2,000 offers per keyword, and a warning says when there
+were more ("project manager" had 964 over the 60 days). A page fails when a
+search failed and no offer is left to read, or when the offers come back without
+a reference or a title, instead of reporting that nothing matched.
+
+A plan page is 25 adverts instead of 50. At one request every two seconds, 50 of
+them passed the 90 seconds a page is given. A live page took 57 seconds.
+
+The language is read from the advert, because Dutch adverts also appear on the
+French page. "Offre d'une autre region" is no longer stored as an employer.
+
+## 2026-12-26: the role filter reads compounds, and "data" in five languages
+
+For a search aimed at "Data Scientist", "Datamanager" and "Team Lead
+Datawarehouse & BI" were refused, because the filter compares whole words, and
+"Data Center Technician" passed on the word "data". Three rules now apply to a
+title before it is compared:
+
+- A Dutch or German compound is split when it ends in a known role or platform
+  word, so "Accountmanager" is an account manager. "Accountant" is not split.
+- "Données", "datos" and "Daten" count as "data". "Base de données",
+  "base de datos" and "Datenbank" count as "database", which is not "data".
+- A data centre and data entry no longer count as data work, each unless a
+  target title or a must-have skill names it.
+
+On the 5,761 distinct titles stored on 26/12 for Belgium, its neighbours, Spain
+and unknown countries, a search for four data and AI titles still keeps 855: 5
+compounds come in, 4 data centre jobs and 1 data entry job go out. A stored list
+changes when its campaign is synthesised again or cleaned up. The title score
+does not use these rules.
+
+## 2026-12-26: an advert's place is read more carefully
+
+The app knew 31 countries, so "Germany, Brazil" named only one it could read and
+passed as a German job. The list now holds the other countries stored adverts
+name, plus more Dutch, French, German and Spanish names. When the source gives
+no country, a location naming several has none of its own and the employer's
+stands. The country a source did give, often the first one named, is kept: of
+the 73 stored adverts in that case, none passes as Belgian by mistake.
+
+A country next to several towns that are all elsewhere is one entry of a list:
+"Berlin, Hamburg, Spanien" is Germany first, not Spain. "Saint-Gilles" without
+its postcode or "Bruxelles" is no longer read as the Brussels one, since France
+has towns of that name: the employer's country decides.
+
+When a source leaves the place empty, the line "Location:", "Standort:",
+"Lieu:", "Standplaats:" or "Ubicación:" in the first 1,500 characters of the
+advert is read before the employer's country. Without it, three Capco adverts
+for Frankfurt passed as Belgian. An advert that says nothing still takes the
+employer's country.
+
+On the 9,318 vacancies of the 26/12 backup, 238 whose location gave no country
+now give one, 5 "Saint-Gilles" lose theirs and one "Australia or US" changes.
+Stored rows keep the country they were collected with, and an opportunity
+changes when its campaign is synthesised again.
+
+Arbeitnow sometimes puts escaped HTML inside real HTML, and the tags stayed in
+94 stored descriptions. They are now removed when an advert is collected.
+
+## 2026-12-26: one posting address is one vacancy
+
+An employer edits a title or moves a job, and the same posting came back as a
+new vacancy and a new opportunity. The 26/12 database holds 104 addresses stored
+more than once, 113 vacancies too many. For alerts, ATS boards and job boards,
+the same source, employer and address is now the same vacancy at any age, even
+under another title or place. It takes the new title and place, and an old
+country does not outlive a move. An alert older than the stored one changes
+neither. A small edit that the usual comparison already recognises within 7 days
+keeps its first wording, as before. Replayed through the writer, those 217 rows leave 112 too many with the
+old rule and 2 with the new one: two EURES addresses shared by two agencies.
+
+Several jobs under one address stay separate when one collection finds them
+together, or when several are already stored. No such case was found in the
+database. `board.generic` keeps the old rule, because its address can be a page
+listing many jobs. An edited posting is offered again to the campaigns that
+follow its board, since one that refused the old title may accept the new one.
+The rows already stored twice are left alone: removing them deletes data. `new_vacancies` and the opportunity counts go down, since an edited
+posting is no longer counted as new.
+
+## 2026-12-26: a DNS that does not answer is not a domain without mail
+
+A lookup that timed out was stored as `no_mx`, "this domain cannot receive
+mail", the same as a name that does not exist. On the 26/12 copy of the base,
+8,128 of the 12,771 `no_mx` probes were timeouts. Asked again, 72 of a sample of
+300 domains stored as `no_mx` had a mail server, `astek.com` and
+`netcompany.com` among them.
+A company with a verdict was never looked at again, so it stayed without a site.
+
+A timeout or a failing name server is now `unreachable`: it is not cached as an
+answer, and is asked again after 3 days. The enrichment pass walks those
+companies again, including the ones stored before this change: 733 companies with
+a vacancy, 544 of them behind an opportunity. On 100 of those 544, 43 got a
+domain, and each of the 43 names matches its site.
+Companies never judged go first, so name servers that are down for good don't
+fill a limited pass. The contact pass follows the same 3 days, and so does a
+timeout already stored as `no_mx`.
+
+An e-mail address is no longer `invalid` when the DNS was silent: it is
+`unknown`, or `risky` for a shared mailbox. So `no_mx` and `invalid` counts go
+down, and `unreachable` goes up.
+
+## 2026-12-26: the email written without a model quotes whole sentences
+
+It took the first line of the profile summary. A LinkedIn PDF wraps its lines, so
+the email could stop in the middle of a sentence ("more than a decade in the
+Benelux tech"). It now takes the first paragraph, ended by a blank line or a
+bullet, up to 400 characters. A longer one is cut after a whole sentence, or
+after a whole word when its first sentence alone is longer. Emails already
+generated keep their text until they are regenerated.

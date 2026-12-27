@@ -1177,6 +1177,41 @@ _SHORT_FILLER_WORDS = frozenset(
     "a an as at by in of on or to au ce de du en et la le op ou te un d f h m v w x jr sr vp".split()
 )
 
+#: Work that carries the word "data" without being a data trade: the building
+#: that houses the servers, and typing records in.
+_NOT_DATA_WORK = (
+    re.compile(
+        r"\bdata[\s-]?cent(?:er|re|rum)s?\b(?![\s-]+of[\s-]+excellence)|"
+        r"\bcentres?[\s-]+de[\s-]+donn[ée]es\b|"
+        r"\bcentros?[\s-]+de[\s-]+datos\b|\brechenzentr\w+"
+    ),
+    re.compile(
+        r"\bdata[\s-]?(?:entry|invoer|typist)\w*|\bsaisie[\s-]+de[\s-]+donn[ée]es\b|"
+        r"\b(?:entrada|introducci[óo]n)[\s-]+de[\s-]+datos\b|\bdatenerfass\w+"
+    ),
+)
+#: A database is no more "data" in French, Spanish or German than in English.
+_DATABASE_RE = re.compile(
+    r"\bbases?[\s-]+de[\s-]+(?:donn[ée]es|datos)\b|\bdatenbank(?:en(?!tw|g))?|\bdatabanken\b|\bdatabank"
+)
+_DATA_WORD_RE = re.compile(r"\b(?:donn[ée]es|datos)\b|\bdaten")
+#: Dutch and German write the subject and the role as one word: "Datamanager",
+#: "Softwareentwickler".  Only a known ending is cut off, so "Accountant" is not
+#: an "account" and "Database" not a "data".
+_COMPOUND_TITLE_RE = re.compile(
+    r"\b(\w{4,}?)(manager|management|engineer|engineering|ingenieur|analist|analyst|architect|"
+    r"architekt|specialist|spezialist|scientist|wetenschapper|wissenschaftler|developer|"
+    r"ontwikkelaar|entwickler|consultant|adviseur|berater|warehouse|warehousing|platt?form)"
+    r"(s|en|in|innen)?\b"
+)
+
+
+def _plain_words(text: str) -> str:
+    """Lower-cased ``text`` with the subject and the role as separate words."""
+    text = text.lower()
+    text = _DATA_WORD_RE.sub("data", _DATABASE_RE.sub("database", text))
+    return _COMPOUND_TITLE_RE.sub(r"\1 \2", text)
+
 
 def _with_aliases(text: str) -> str:
     """Lower-cased ``text`` with each short domain term under one name."""
@@ -1279,16 +1314,23 @@ def role_relevance(
     if not titles and not families and not skills:
         return None
 
-    title_l = (title or "").lower()
+    raw_title = (title or "").lower()
+    asked = " | ".join([*titles, *skills]).lower()
+    for other_work in _NOT_DATA_WORK:
+        # Someone who asks for data centres, or for data entry, keeps them.
+        if not other_work.search(asked):
+            raw_title = other_work.sub(" ", raw_title)
+    title_l = _plain_words(raw_title)
     family_l = (function_family or "").lower()
     title_tokens = _scope_tokens(title_l)
-    body = f"{title_l} {(description or '')[:400].lower()}"
+    body = f"{raw_title} {(description or '')[:400].lower()}"
 
     # A target title (or an accepted synonym) appears verbatim.
     for wanted in titles:
-        if _mentions(wanted, title_l):
+        if _mentions(wanted, raw_title):
             return None
     # ...or enough of its words appear in the title...
+    titles = [_plain_words(t) for t in titles]
     for wanted in titles:
         # "HR Manager" is told apart by "HR", too short to be a token.
         short = _short_words(wanted)
@@ -1326,7 +1368,7 @@ def role_relevance(
         if keywords:
             if any(keyword in _keyword_tokens(title_l) for keyword in keywords):
                 return None
-            words = _keyword_tokens(body)
+            words = _keyword_tokens(_plain_words(body))
             words |= {word[:-1] for word in words if len(word) > 4 and word.endswith("s")}
             if len(words.intersection(keywords)) >= 2:
                 return None

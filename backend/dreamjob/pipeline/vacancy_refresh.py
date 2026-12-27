@@ -66,8 +66,11 @@ class BoardUnreadable(RuntimeError):
     """The board could not be read at all (no adapter for its vendor)."""
 
 
-async def _read_board(board: dict[str, Any], egress: EgressClient) -> list[dict]:
-    """Read one ATS board and return the vacancy rows this read created.
+async def _read_board(board: dict[str, Any], egress: EgressClient) -> tuple[list[dict], int]:
+    """Read one ATS board: the vacancy rows to offer, and how many are new.
+
+    A posting edited under its address is offered again without being new: a
+    campaign that refused its old title or place may accept the current one.
 
     Mirrors :func:`watchlist._ats_board` (same adapter, same plan item, same
     writer) but keeps the writer's outcomes, because only they say which rows
@@ -90,12 +93,13 @@ async def _read_board(board: dict[str, Any], egress: EgressClient) -> list[dict]
     )
     records = await adapter.run(item)
     writer = knowledge_base.KnowledgeBaseWriter(adapter_key=adapter_key)
-    created = [
-        outcome.entity_id
-        for outcome in writer.write_many(records)
-        if outcome.entity_type == "vacancy" and outcome.created
+    outcomes = [o for o in writer.write_many(records) if o.entity_type == "vacancy"]
+    offered = [
+        o.entity_id for o in outcomes
+        if o.created or o.matched_on == knowledge_base.MATCHED_ON_URL
     ]
-    return [row for row in (kb_repo.get_vacancy(vid) for vid in created) if row]
+    rows = [row for row in (kb_repo.get_vacancy(vid) for vid in offered) if row]
+    return rows, sum(o.created for o in outcomes)
 
 #: ``app_setting`` key holding the last company id a pass read.
 SETTING_CURSOR = "vacancy_refresh.cursor"
@@ -185,22 +189,22 @@ async def refresh(*, limit: int = BOARDS_PER_PASS) -> dict[str, Any]:
     async with EgressClient() as egress:
         for board in chosen:
             try:
-                new_rows = await _read_board(board, egress)
+                rows, new = await _read_board(board, egress)
             except Exception as exc:  # noqa: BLE001 - a dead board is counted, not raised
                 log.info("Vacancy refresh: %s/%s not read: %s",
                          board["vendor"], board["slug"], f"{type(exc).__name__}: {exc}"[:300])
-                new_rows = None
+                rows = None
             admin_repo.set_setting(SETTING_CURSOR, board["company_id"])
             report["boards"] += 1
-            if new_rows is None:
+            if rows is None:
                 report["errors"] += 1
                 continue
-            if not new_rows:
+            if not rows:
                 continue
-            report["new_vacancies"] += len(new_rows)
+            report["new_vacancies"] += new
             for seeker_id, campaign_id in board["followers"]:
                 try:
-                    added = watchlist.add_to_ranked_list(seeker_id, campaign_id, new_rows)
+                    added = watchlist.add_to_ranked_list(seeker_id, campaign_id, rows)
                 except Exception:  # noqa: BLE001 - one campaign must not stop the board
                     log.exception("Vacancy refresh could not add to campaign %s", campaign_id)
                     report["errors"] += 1

@@ -16,7 +16,7 @@ Specification v0.3.
 Dream Job started as [stepvda/dreamjob](https://github.com/stepvda/dreamjob).
 This repository is my own continuation, started from one snapshot (commit
 `422d760`, 2026-10-06), so its history begins there. The snapshot carried 2,193
-of the 2,892 tests the CI command runs today.
+of the 3,023 tests the CI command runs today.
 
 ## What I built here
 
@@ -51,6 +51,23 @@ LLM calls off the cloud fallback.
 
 React SPA, Python/FastAPI, SQLite (WAL), DeepSeek (OpenAI-compatible), Playwright
 over CDP.
+
+## Screenshots
+
+Demo data only: the candidate, the companies and the contact are invented, and
+no LLM was called.
+
+LinkedIn and the CV disagree, and you decide which one is right:
+
+![Two disagreements between a LinkedIn export and a CV, each waiting for a decision](docs/screenshots/profile-conflicts.png)
+
+Vacancies ranked against the profile and the directives:
+
+![Four vacancies with their score, salary range and weakest component](docs/screenshots/ranked-opportunities.png)
+
+An application ready to review, before anything is sent:
+
+![An application package with its recipient, its checks and the email text](docs/screenshots/application-package.png)
 
 ## Quickstart
 
@@ -101,10 +118,10 @@ unit tests refuse every host but loopback. A Playwright e2e harness lives under
 
 ## Key numbers
 
-2,868 of 2,892 tests pass offline, 24 skipped, none failing (15 need the
+2,999 of 3,023 tests pass offline, 24 skipped, none failing (15 need the
 gitignored personal export and CV, 9 skip until `frontend/dist` is built). The
-run takes 9 to 15 minutes, depending on the machine. 251 Python modules (132,124
-lines), 147 JS modules (45,189 lines), 163 test files (76,411 lines), 23 routers
+run takes 9 to 15 minutes, depending on the machine. 251 Python modules (132,439
+lines), 147 JS modules (45,189 lines), 164 test files (77,092 lines), 23 routers
 and 364 API paths, 101 tables, 158 indexes, 47 migrations, 36 source adapters
 (30 enabled), 24 versioned prompt templates, 21 help screens and 142 glossary
 terms. 156 of 157 specification requirements are cited in the source (103/104
@@ -146,6 +163,7 @@ Must, 44/44 Should, 9/9 Could); the one missing is the DPIA itself.
 | [Technical Architecture](docs/Technical_Architecture.md) | How it is built, plus setup, configuration and operation (section 12) |
 | [DPIA](docs/DPIA.md) | Data-protection impact assessment (NFR-304) |
 | [Collection outcome states](docs/Collection_Outcome_States.md) | What every collection result means |
+| [Consistency results](docs/Consistency_Results.md) | The factual check on generated documents, measured |
 | [Employer kind results](docs/Employer_Kind_Results.md) | Agency classification, measured |
 | [Agency research design](docs/Agency_Research_Design.md), [interim agencies proposal](docs/Interim_Agencies_Proposal.md), [data gathering plan](docs/Data_Gathering_Plan.md) | The reasoning behind the employer-kind ladder and the collectors' rules, cited by section from the code |
 | [Decisions](docs/decisions.md) | Choices the code alone doesn't explain |
