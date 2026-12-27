@@ -32,6 +32,7 @@ reaches the ranked list as a ``timing_flag`` without a separate job.
 from __future__ import annotations
 
 import logging
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -340,6 +341,26 @@ def _needs_filing_refresh(company_id: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
+def _outdated_scores(record: dict, existing: dict) -> Collection[str]:
+    """The score columns an edited posting makes wrong.
+
+    New wording drops everything, the model's opinion included.  A new salary or
+    date only drops the total: the opinion was about the text, and is reused.
+    Only the salary fields the posting states are compared: the compensation
+    pass fills in the others.
+    """
+
+    def changed(*fields: str) -> bool:
+        return any((record.get(f) or None) != (existing.get(f) or None) for f in fields)
+
+    if changed("title", "description", "location"):
+        return opp_repo.SCORE_FIELDS
+    salary = [f for f in ("comp_min", "comp_max", "comp_currency") if record.get(f)]
+    if changed("posted_at", "comp_is_stated", *salary):
+        return ("score",)
+    return ()
+
+
 def add_to_ranked_list(
     job_seeker_id: str, campaign_id: str, vacancies: list[dict]
 ) -> list[str]:
@@ -369,23 +390,19 @@ def add_to_ranked_list(
         if vacancy.get("company_id"):
             record["timing_flag"] = signals_mod.timing_flag_for(vacancy["company_id"])
         existing = opp_repo.find_by_vacancy(campaign_id, vacancy["id"])
+        outdated = _outdated_scores(record, existing) if existing else ()
+        if outdated:
+            # Before the posting is stored: stopped in between, the row is left
+            # without a score, not with the score of its old version.
+            opp_repo.save_scores(
+                existing["id"], dict.fromkeys(outdated), job_seeker_id=job_seeker_id
+            )
         opportunity_id, created = opp_repo.upsert_synthesised(
             job_seeker_id, campaign_id, record, existing
         )
         if created:
             added.append(opportunity_id)
-        elif any(
-            (record.get(field) or None) != (existing.get(field) or None)
-            for field in ("title", "description", "location")
-        ):
-            # The posting was edited: the score and the model's opinion of its old
-            # wording are dropped, and the row is not reported as new.
-            opp_repo.save_scores(
-                opportunity_id,
-                {"score": None, "score_detail": None, "rationale": None},
-                job_seeker_id=job_seeker_id,
-            )
-        elif existing.get("score") is not None:
+        elif not outdated and existing.get("score") is not None:
             continue
         to_score.append(opportunity_id)
 

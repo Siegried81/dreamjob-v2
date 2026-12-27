@@ -219,6 +219,12 @@ def retry_after_seconds(resp: Any) -> float | None:
     return seconds + 60.0 * int(minutes or 0) + 3600.0 * int(hours or 0)
 
 
+def _free_at(resp: Any) -> float | None:
+    """When a refused key frees up, so the time spent on the next key counts."""
+    wait = retry_after_seconds(resp)
+    return None if wait is None else time.monotonic() + wait
+
+
 def error_detail(resp: Any) -> str:
     """The provider's error code and a short slice of its body, for the log.
 
@@ -881,7 +887,7 @@ class LLMClient:
                         if provider == "local"
                         else self.timeout
                     )
-                    refused: list[float | None] = []  # each limited key's wait, None if unnamed
+                    refused: list[float | None] = []  # when each limited key frees up, None if unnamed
                     with httpx.Client(timeout=timeout) as client:
                         for key in keys:
                             resp = client.post(
@@ -895,7 +901,7 @@ class LLMClient:
                             if resp.status_code not in _KEY_SPECIFIC_STATUSES:
                                 break
                             if resp.status_code == 429:
-                                refused.append(retry_after_seconds(resp))
+                                refused.append(_free_at(resp))
                         if (
                             resp.status_code == 400
                             and not budget_retried
@@ -920,7 +926,7 @@ class LLMClient:
                                 json=payload,
                             )
                             if resp.status_code == 429:
-                                refused.append(retry_after_seconds(resp))
+                                refused.append(_free_at(resp))
                     if resp.status_code == 413:
                         # The same request is refused the same way every time,
                         # so it is neither retried nor sent with another key.
@@ -933,7 +939,7 @@ class LLMClient:
                     # The doubled try above can be refused before the last key was
                     # called: then the short backoff is enough, a key is still free.
                     all_tried = resp.status_code == 429 and key == keys[-1]
-                    known = [wait for wait in refused if wait is not None]
+                    known = [max(0.0, at - time.monotonic()) for at in refused if at is not None]
                     asked = min(known, default=0.0) if all_tried else 0.0
                     if asked > _RATE_LIMIT_WAIT_MAX and None in refused:
                         # A key that named no delay may be free again soon.

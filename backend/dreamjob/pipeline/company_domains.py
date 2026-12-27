@@ -514,7 +514,7 @@ async def judge(
 
     # The MX cache can still hold a silent DNS as "no mail": ask it again.
     mx = await asyncio.to_thread(
-        validation.mx_for, domain, force=ladder.probe_was_silent(cached)
+        validation.mx_for, domain, recheck_negative=ladder.probe_was_silent(cached)
     )
     if not mx.has_mx:
         await asyncio.to_thread(
@@ -902,7 +902,7 @@ async def _with_mail_exchanger(
         if cached and ladder.probe_is_fresh(cached) and cached.get("outcome") in ("no_mx", "unreachable"):
             return item, str(cached["outcome"]), str(cached.get("evidence") or "")
         mx = await asyncio.to_thread(
-            validation.mx_for, domain, force=ladder.probe_was_silent(cached)
+            validation.mx_for, domain, recheck_negative=ladder.probe_was_silent(cached)
         )
         if mx.has_mx:
             return item, "has_mx", ""

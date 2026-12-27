@@ -570,6 +570,11 @@ def upsert_synthesised(
         return create_opportunity(job_seeker_id, campaign_id, fields), True
     if not _replaces_placement(fields, existing):
         fields = {k: v for k, v in fields.items() if k not in PLACEMENT_FIELDS}
+    if not fields.get("comp_is_stated") and not existing.get("comp_is_stated"):
+        # A posting that names no salary does not erase the estimate (FR-264).
+        fields = {
+            k: v for k, v in fields.items() if k not in COMPENSATION_FIELDS or v is not None
+        }
     update_opportunity(existing["id"], fields, job_seeker_id=job_seeker_id)
     return str(existing["id"]), False
 

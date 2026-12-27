@@ -478,7 +478,7 @@ async def confirm_domain(
         )
 
     # The MX cache can still hold that silence as "no mail": ask the DNS again.
-    mx = await asyncio.to_thread(validation.mx_for, domain, force=probe_was_silent(cached))
+    mx = await asyncio.to_thread(validation.mx_for, domain, recheck_negative=probe_was_silent(cached))
     if not mx.has_mx:
         verdict = DomainVerdict(domain, mx.refusal, mx.error or "no mail exchanger")
         await asyncio.to_thread(
@@ -972,6 +972,14 @@ async def resolve_company(
         contacts_repo.usable_contacts_for_company, outcome.company_id
     )
     known = [row for row in known if (row.get("email") or "").strip()]
+    # An address stored while the DNS was silent has no verdict yet: ask first.
+    for row in known:
+        if validation.DNS_SILENT in str(row.get("email_validation_detail") or ""):
+            verdict = await asyncio.to_thread(
+                validation.validate_contact, row, allow_smtp=allow_smtp
+            )
+            row["email_validation"] = verdict.result
+    known = [row for row in known if row.get("email_validation") != validation.INVALID]
     if known:
         best = max(known, key=lambda r: float(r.get("confidence") or 0))
         outcome.status = "reachable"

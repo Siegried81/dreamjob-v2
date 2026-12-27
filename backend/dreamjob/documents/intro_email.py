@@ -379,7 +379,10 @@ def _fallback_body(
     if cv.summary:
         # A summary read from a PDF keeps the line breaks of the page, so only a
         # blank line ends its first paragraph, or a bullet, which is no sentence.
-        first = re.split(r"\n\s*\n|\n\s*[-*•▪–—·]\s", cv.summary.strip())[0]
+        # A dash needs a space or a capital after it: "-based" and "-5 %" are wraps.
+        first = re.split(
+            r"\n\s*\n|\n\s*(?:[•▪·]|[-*–—](?:\s|(?=[A-ZÀ-ÖØ-Þ])))", cv.summary.strip()
+        )[0]
         paragraphs.append(_clip(" ".join(first.split()), 400))
     elif skills:
         paragraphs.append(value_line[lang])

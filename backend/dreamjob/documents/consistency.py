@@ -82,11 +82,12 @@ _YEAR_RE = re.compile(r"\b(19|20)\d{2}\b")
 _NUMBER_RE = re.compile(r"\d+(?:[ .,]\d{3})*(?:[.,]\d+)?")
 #: A word with digits after its letters (p95, S3, B2B, Python3.11) is a name, not
 #: a figure: read as one, "p95 latency" in a profile would support an invented
-#: "95 %".  A currency code or a multiplier (EUR45, x10) does state a figure.
+#: "95 %".  A currency code or a multiplier (EUR45, x10) does state a figure;
+#: GHS07 is a hazard pictogram, not seven cedis.
 _NAME_WITH_DIGITS_RE = re.compile(
     r"(?<![^\W_])(?!(?:eur|usd|gbp|chf|sek|dkk|nok|pln|czk|huf|ron|bgn|try|cad|aud|jpy|cny|inr"
     r"|sgd|hkd|nzd|aed|sar|qar|ils|zar|mad|brl|mxn|krw|uah|rsd"
-    r"|isk|hrk|egp|kes|ngn|tnd|dzd|ghs|xof|xaf|thb|idr|myr|vnd|twd|pkr|clp|kwd|bhd|omr|jod"
+    r"|isk|hrk|egp|kes|ngn|tnd|dzd|ghs(?!0\d\b)|xof|xaf|thb|idr|myr|vnd|twd|pkr|clp|kwd|bhd|omr|jod"
     r"|x)\d)[^\W\d_]+\d\w*(?:[.,]\d+)*",
     re.IGNORECASE,
 )

@@ -243,17 +243,22 @@ def _resolve_mx(domain: str, timeout: float = 5.0) -> MXResult:
         )
 
 
-def mx_for(domain: str, *, max_age_days: int = 7, force: bool = False) -> MXResult:
+def mx_for(
+    domain: str, *, max_age_days: int = 7, force: bool = False, recheck_negative: bool = False
+) -> MXResult:
     """MX hosts for a domain, cached in ``email_domain_state`` (FR-305).
 
     A lookup the DNS did not answer is not cached, so the next caller asks again.
+    ``recheck_negative`` trusts only a cached yes: an older "no mail" can be a
+    silence that was stored as an answer.
     """
     domain = (domain or "").lower()
     if not domain:
         return MXResult(has_mx=False, error="no domain")
 
     state = repo.domain_state(domain)
-    if state and not force and state.get("mx_checked_at"):
+    trusted = state and (state.get("has_mx") or not recheck_negative)
+    if trusted and not force and state.get("mx_checked_at"):
         if _age_days(state["mx_checked_at"]) < max_age_days:
             return MXResult(
                 has_mx=bool(state.get("has_mx")),
@@ -511,6 +516,11 @@ def validate(
     if not force:
         cached = repo.cached_validation(address)
         if cached and not _supersedable(cached, allow_smtp):
+            if contact_id:
+                repo.set_validation(
+                    contact_id, cached["result"], cached.get("detail"),
+                    checked_at=cached["checked_at"],
+                )
             return ValidationResult(
                 email=address,
                 result=cached["result"],

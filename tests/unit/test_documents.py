@@ -1097,6 +1097,7 @@ def test_a_judge_answer_that_cannot_be_read_is_not_an_all_clear(answer, claims, 
         ("SEK450.000, eur45.000, AED500, x10", {"450000", "45000", "500", "10"}),
         ("ISK450000, KES120000", {"450000", "120000"}),
         ("RS232, PHP8", set()),
+        ("GHS07 pictogram, GHS700 budget, GHS1.200", {"700", "1200"}),
         ("La couverture passe de 23 % à 95 %", {"23", "95"}),
         ("EUR45.000 budget, €30 per dag, 25.000 Entwickler", {"45000", "30", "25000"}),
         ("10x sneller, 40+ Kunden, 24/7", {"10", "40", "24", "7"}),
@@ -1946,6 +1947,10 @@ def test_a_non_breaking_hyphen_prints_as_a_hyphen() -> None:
         ("- Built APIs\n- Led a team", "- Built APIs"),
         ("I build back ends.\n\u2014 Built APIs\n\u2014 Led a team", "I build back ends."),
         ("I build back ends.\n\u00b7 Built APIs\n\u00b7 Led a team", "I build back ends."),
+        ("I build back ends.\n-Built APIs\n-Led a team", "I build back ends."),
+        ("I build back ends.\n\u2022dbt models", "I build back ends."),
+        ("I moved a cloud\n-based stack and cut costs by\n-5 % a year.",
+         "I moved a cloud -based stack and cut costs by -5 % a year."),
     ],
 )
 def test_the_plain_email_quotes_the_first_paragraph_of_the_summary(

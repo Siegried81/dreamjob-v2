@@ -409,14 +409,26 @@ _VERDICT_PREDATES_THE_DOMAIN = """
 #: How long an answer that never came stands, for a domain or for a company.
 UNREACHABLE_RETRY_DAYS = 3
 
+#: A stored address whose domain got no DNS answer (``email_validate.DNS_SILENT``).
+#: Not one campaign's private address: the ladder never sees it, so it could
+#: never check it, and the company would come back for good.
+_UNCHECKED_ADDRESS = """
+    COALESCE({alias}.email_validation_detail, '')
+        LIKE '%the DNS did not answer for this domain%'
+    AND ({alias}.shareable = 1 OR {alias}.owning_campaign_id IS NULL)
+"""
+
 #: A company given up on while the DNS was silent for one of its candidate
-#: domains is asked again after :data:`UNREACHABLE_RETRY_DAYS` (the ``?``).
+#: domains, or holding an address the DNS was silent for, is asked again after
+#: :data:`UNREACHABLE_RETRY_DAYS` (the ``?``).
 _VERDICT_WITHOUT_DNS = f"""
-    (r.status = 'unreachable'
-     AND COALESCE(co.domain, '') = ''
-     AND r.resolved_at < ?
-     AND EXISTS (SELECT 1 FROM {CANDIDATE_TABLE} k
-                  WHERE k.company_id = co.id AND {DNS_UNANSWERED}))
+    (r.resolved_at < ?
+     AND ((r.status = 'unreachable'
+           AND COALESCE(co.domain, '') = ''
+           AND EXISTS (SELECT 1 FROM {CANDIDATE_TABLE} k
+                        WHERE k.company_id = co.id AND {DNS_UNANSWERED}))
+          OR EXISTS (SELECT 1 FROM usable_contact s
+                      WHERE s.company_id = co.id AND {_UNCHECKED_ADDRESS.format(alias="s")})))
 """
 
 #: How the work list is ordered.  ``recency`` spends the budget where the corpus
@@ -600,16 +612,17 @@ def all_companies_for_contact(
     # ``_HAS_USABLE_CONTACT`` asks the ``usable_contact`` view - which itself
     # reads ``contact_objection`` - for every row of ``company``; on the live
     # corpus that is 5,960 view evaluations before the sweep can report its
-    # first tick.  The predicate below is exactly ``_HAS_USABLE_CONTACT``'s
-    # (the view already excludes FR-304 ``invalid`` and NFR-302 objections), so
-    # the materialised answer is the same set the per-row ``EXISTS`` produced.
+    # first tick.  The predicate below is ``_HAS_USABLE_CONTACT``'s (the view
+    # already excludes FR-304 ``invalid`` and NFR-302 objections), less the
+    # addresses the DNS has not answered for, which cover nobody yet.
     # The ``DISTINCT`` keeps the ``IN`` a membership test.
-    covered_cte = """
+    covered_cte = f"""
         WITH covered AS MATERIALIZED (
             SELECT DISTINCT u.company_id
               FROM usable_contact u
              WHERE u.email IS NOT NULL AND u.email != ''
                AND u.company_id IS NOT NULL
+               AND NOT ({_UNCHECKED_ADDRESS.format(alias="u")})
         )
     """
     # ``include_covered`` is the refresh: companies with a contact come back and

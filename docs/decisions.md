@@ -877,14 +877,21 @@ served from the cache: the DNS is asked again each time.
 
 A company found `unreachable` while the DNS was silent for one of its candidate
 domains is offered to the contact passes again after 3 days, not 14. The new
-question skips the MX cache, where an old timeout can still be stored as "no mail".
+question skips a "no mail" in the MX cache, which can be an old timeout, and keeps a
+"has mail". A company whose stored address is still waiting for a DNS answer comes back
+the same way, and that address is checked before it is used. In the sweep over all
+companies, such an address no longer counts as a contact. If the DNS is still silent,
+the address stays the company's known contact, `unknown` and not sendable, and no other
+one is searched for until the next try.
 
 An Actiris page needs every keyword search to answer. When one fails, the page
 is an error with no advert, instead of a page missing that keyword's adverts.
 
 An edited posting that already has an opportunity is scored again on its new
-wording, and the model's opinion of the old one is dropped. It is still not
-counted as new.
+wording, and the model's opinion of the old one is dropped. A new salary or posting
+date also changes the score, but keeps that opinion, which is about the text. The
+posting is still not counted as new. A posting read again without a salary keeps the
+estimated one, which used to be erased.
 
 A town followed by an American state is American: "Dublin, Ohio", "Berlin,
 Connecticut". States and codes that can also be a town or a country (Georgia,

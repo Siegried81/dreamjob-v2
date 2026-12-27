@@ -102,6 +102,7 @@ def test_every_key_rate_limited_waits_for_the_window_groq_names(monkeypatch) -> 
         client_mod.httpx, "Client", _per_call([limited, limited, _Response(ANSWER)], seen)
     )
     monkeypatch.setattr(client_mod.time, "sleep", slept.append)
+    monkeypatch.setattr(client_mod.time, "monotonic", lambda: 10.0 * len(seen))
 
     result = _client(**MODELS, deepseek_api_key_2="k2").complete(
         "classify.employer_kind", "s", "u", retries=2
@@ -109,7 +110,8 @@ def test_every_key_rate_limited_waits_for_the_window_groq_names(monkeypatch) -> 
 
     assert result.text == '{"ok": true}'
     assert seen == ["k1", "k2", "k1"]
-    assert slept == [33.78], "the 2 s backoff alone retried inside Groq's window"
+    # Not the 2 s backoff, and less the 10 s the second key took to answer.
+    assert slept == [pytest.approx(23.78)]
 
 
 @pytest.mark.usefixtures("db")
@@ -174,7 +176,7 @@ def test_a_key_that_names_no_delay_does_not_hide_the_one_that_does(
         "classify.employer_kind", "s", "u", retries=1
     )
 
-    assert slept == [waited]
+    assert slept == [pytest.approx(waited, abs=0.5)]
 
 
 @pytest.mark.parametrize("order", [(RATE_BODY, DAY_BODY), (DAY_BODY, RATE_BODY)])
@@ -191,7 +193,7 @@ def test_the_key_that_frees_up_first_sets_the_wait(monkeypatch, order) -> None:
     )
 
     assert result.text == '{"ok": true}'
-    assert slept == [33.78]
+    assert slept == [pytest.approx(33.78, abs=0.5)]
 
 
 @pytest.mark.usefixtures("db")

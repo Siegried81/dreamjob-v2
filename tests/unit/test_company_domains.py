@@ -737,3 +737,85 @@ def test_the_contact_passes_select_a_company_the_dns_did_not_answer_for(
     new = _company("Nieuw Bedrijf BV")
     _vacancy(new)
     assert ids(apply_repo.companies_needing_contact(10, order="vacancies")) == [new, *expected]
+
+
+def test_a_mail_exchanger_found_after_a_silence_is_not_asked_for_twice(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The second question of one pass could time out and lose the answer."""
+    answers = [
+        validation.MXResult(has_mx=True, hosts=["mail.weerwerkgent.be"]),
+        validation.MXResult(has_mx=False, error="LifetimeTimeout", inconclusive=True),
+    ]
+    monkeypatch.setattr(validation, "_resolve_mx", lambda _d: answers.pop(0))
+
+    first = validation.mx_for("weerwerkgent.be", recheck_negative=True)
+    second = validation.mx_for("weerwerkgent.be", recheck_negative=True)
+
+    assert first.has_mx and second.has_mx and second.from_cache
+
+
+@pytest.mark.parametrize(
+    ("days", "has_mx", "selected", "verdict"),
+    [(4, True, True, "risky"), (4, False, True, None), (1, True, False, "risky")],
+)
+def test_a_contact_the_dns_was_silent_for_is_checked_again(
+    monkeypatch: pytest.MonkeyPatch, days: int, has_mx: bool, selected: bool, verdict: str | None
+) -> None:
+    from dreamjob.db.repositories import apply as apply_repo
+    from dreamjob.db.repositories import contacts as contacts_repo
+
+    company_id = _company("Weerwerk Gent BV")
+    _vacancy(company_id)
+    _dns(monkeypatch, dns.resolver.LifetimeTimeout(), dns.resolver.LifetimeTimeout())
+    silent = validation.validate("jobs@weerwerkgent.be")
+    contact_id, _ = contacts_repo.upsert_contact(
+        {
+            "company_id": company_id,
+            "email": "jobs@weerwerkgent.be",
+            "email_validation": silent.result,
+            "email_validation_detail": silent.detail,
+            "shareable": 1,
+        }
+    )
+    apply_repo.record_resolution(company_id, {"status": "reachable"})
+    execute(
+        "UPDATE apply_contact_resolution SET resolved_at = ?",
+        ((datetime.now(UTC) - timedelta(days=days)).isoformat(timespec="seconds"),),
+    )
+
+    # One campaign's private address is not one the ladder can check again.
+    execute("UPDATE contact SET shareable = 0, owning_campaign_id = 'other'")
+    assert apply_repo.companies_needing_contact(10) == []
+    execute("UPDATE contact SET shareable = 1, owning_campaign_id = NULL")
+
+    expected = [company_id] if selected else []
+    for rows in (
+        apply_repo.companies_needing_contact(10),
+        apply_repo.all_companies_for_contact(10),
+    ):
+        assert [row["company_id"] for row in rows] == expected
+
+    _offline(monkeypatch)
+    monkeypatch.setattr(
+        validation, "_resolve_mx",
+        lambda d: validation.MXResult(has_mx=has_mx, hosts=[f"mail.{d}"] if has_mx else []),
+    )
+    # Another page checked the address first: the stored contact still learns it.
+    validation.validate("jobs@weerwerkgent.be", allow_smtp=False)
+    checked_at = "2026-01-02T03:04:05+00:00"
+    execute("UPDATE email_validation_cache SET checked_at = ?", (checked_at,))
+    outcome = asyncio.run(
+        apply_contacts.resolve_company(
+            {"company_id": company_id, "company_name": "Weerwerk Gent BV"},
+            egress=_Egress({}),
+        )
+    )
+
+    stored = query_one("SELECT * FROM contact WHERE id = ?", (contact_id,))
+    assert stored["email_validation"] == (verdict or "invalid")
+    assert stored["email_validated_at"] == checked_at, "the date of the check, not of the copy"
+    assert (outcome.status == "reachable") is has_mx
+    if has_mx:
+        assert outcome.validation == verdict
+        assert apply_repo.companies_needing_contact(10) == []

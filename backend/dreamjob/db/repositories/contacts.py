@@ -673,7 +673,9 @@ def upsert_contact(values: dict) -> tuple[str, bool]:
     return existing["id"], False
 
 
-def set_validation(contact_id: str, result: str, detail: dict | None = None) -> None:
+def set_validation(
+    contact_id: str, result: str, detail: dict | None = None, *, checked_at: str | None = None
+) -> None:
     """Store the FR-304 verdict and keep FR-303 uncertainty in step.
 
     A composed address stops being uncertain only when the verdict is
@@ -691,7 +693,7 @@ def set_validation(contact_id: str, result: str, detail: dict | None = None) -> 
         {
             "email_validation": result,
             "email_validation_detail": to_json(detail) if detail else None,
-            "email_validated_at": utcnow(),
+            "email_validated_at": checked_at or utcnow(),
             "email_uncertain": uncertain,
         },
     )
