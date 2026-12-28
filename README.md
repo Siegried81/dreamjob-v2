@@ -102,6 +102,7 @@ environment.
 Mail, a local model, semantic search,
 Google Calendar, Docker and every setting are in
 [Technical Architecture, section 12](docs/Technical_Architecture.md#12-setup-configuration-and-operation).
+The published Docker image is [`siegried/dreamjob-v2`](https://hub.docker.com/r/siegried/dreamjob-v2).
 
 ## Tests
 
